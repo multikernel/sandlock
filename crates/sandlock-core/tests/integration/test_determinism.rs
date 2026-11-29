@@ -441,7 +441,7 @@ async fn test_time_start_absolute_deadlines() {
         .build()
         .unwrap();
     let script = r#"
-import ctypes, os, signal, time
+import ctypes, errno, os, signal, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
 CLOCK_REALTIME, CLOCK_MONOTONIC, TIMER_ABSTIME = 0, 1, 1
 class Timespec(ctypes.Structure):
@@ -454,8 +454,21 @@ def elapsed(f):
     f()
     return time.monotonic() - start
 def nanosleep(clock):
-    ts = deadline(clock, 0.2)
-    assert libc.clock_nanosleep(clock, TIMER_ABSTIME, ctypes.byref(ts), None) == 0
+    # The second deadline is the first one moved on in the same struct, as a
+    # periodic loop does it.
+    ts = deadline(clock, 0.1)
+    for _ in range(2):
+        assert libc.clock_nanosleep(clock, TIMER_ABSTIME, ctypes.byref(ts), None) == 0
+        t = ts.sec * 10**9 + ts.nsec + 10**8
+        ts.sec, ts.nsec = t // 10**9, t % 10**9
+def interrupted():
+    # A handled signal ends the sleep early, and the retry with the same
+    # struct still ends at the deadline.
+    ts = deadline(CLOCK_REALTIME, 0.3)
+    main = threading.main_thread().ident
+    threading.Timer(0.1, signal.pthread_kill, (main, signal.SIGUSR1)).start()
+    assert libc.clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, ctypes.byref(ts), None) == errno.EINTR
+    assert libc.clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, ctypes.byref(ts), None) == 0
 def timerfd(clock):
     fd = libc.timerfd_create(clock, 0)
     assert fd >= 0, ctypes.get_errno()
@@ -471,10 +484,12 @@ def posix_timer(clock):
     signal.sigwait({signal.SIGALRM})
     libc.timer_delete(timer)
 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+signal.signal(signal.SIGUSR1, lambda *_: None)
 assert time.gmtime(time.time()).tm_year == 2000
 for name, f in [('sleep', lambda: time.sleep(0.2)),
                 ('nanosleep realtime', lambda: nanosleep(CLOCK_REALTIME)),
                 ('nanosleep monotonic', lambda: nanosleep(CLOCK_MONOTONIC)),
+                ('nanosleep interrupted', interrupted),
                 ('timerfd realtime', lambda: timerfd(CLOCK_REALTIME)),
                 ('timerfd monotonic', lambda: timerfd(CLOCK_MONOTONIC)),
                 ('timer realtime', lambda: posix_timer(CLOCK_REALTIME)),

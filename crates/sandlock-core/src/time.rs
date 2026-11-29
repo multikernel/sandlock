@@ -1,13 +1,18 @@
 // Time offset handler — calculates virtual time offset and handles absolute
 // timer syscalls for time virtualization support.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use crate::seccomp::notif::{read_child_mem, write_child_mem, NotifAction};
+use crate::seccomp::notif::{id_valid, read_child_mem, write_child_mem, Deferred, NotifAction};
 use crate::sys::structs::SeccompNotif;
 use std::os::unix::io::RawFd;
 
 const TIMER_ABSTIME: u64 = 1;
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+/// How often a sleep the supervisor waits out for the child looks for a
+/// signal that ends it early, or a child that is gone.
+const SLEEP_CHECK: Duration = Duration::from_millis(20);
 
 /// The clocks the vDSO stubs shift. An absolute deadline the child computed
 /// from one of them carries the offset; every other clock reads real time.
@@ -37,8 +42,10 @@ fn epoch_secs(t: SystemTime) -> i64 {
 /// Handle clock_nanosleep/timerfd_settime/timer_settime with TIMER_ABSTIME.
 ///
 /// An absolute deadline on CLOCK_REALTIME was computed from the vDSO-shifted
-/// wall clock (offset added), so the offset is subtracted here and the kernel
-/// receives the real deadline. The monotonic and CPU-time clocks are never
+/// wall clock (offset added), so the offset is taken out and the real
+/// deadline is what counts. clock_nanosleep is answered by the supervisor
+/// sleeping until then; for the timers the kernel receives the real deadline
+/// in the caller's itimerspec. The monotonic and CPU-time clocks are never
 /// shifted, so their deadlines pass through untouched.
 ///
 /// Continue safety (issue #27): every `Continue` in this function is safe.
@@ -61,7 +68,9 @@ pub(crate) fn handle_timer(notif: &SeccompNotif, time_offset: i64, notif_fd: Raw
     }
 
     if nr == libc::SYS_clock_nanosleep as i64 {
-        if !is_shifted_clock(notif.data.args[0] as i32 as i64) {
+        // The only shifted clock that can be slept on: the kernel refuses
+        // CLOCK_REALTIME_COARSE here with EOPNOTSUPP.
+        if notif.data.args[0] as i32 != libc::CLOCK_REALTIME {
             return NotifAction::Continue;
         }
         // timespec is directly at args[2]
@@ -69,7 +78,21 @@ pub(crate) fn handle_timer(notif: &SeccompNotif, time_offset: i64, notif_fd: Raw
         if ts_addr == 0 {
             return NotifAction::Continue;
         }
-        adjust_tv_sec(notif_fd, notif.id, notif.pid, ts_addr, time_offset);
+        // Rewriting the deadline in place would leave the real one in the
+        // caller's timespec, and a caller that reuses it (a periodic loop, a
+        // retry after EINTR) would have it un-shifted a second time. So the
+        // timespec is only read, and the supervisor sleeps until the real
+        // deadline. One that can't be read or isn't valid goes to the kernel,
+        // which fails it as it would without time_start.
+        return match read_timespec(notif_fd, notif.id, notif.pid, ts_addr) {
+            Some((sec, nsec)) if (0..NANOS_PER_SEC).contains(&nsec) => {
+                let deadline = (i128::from(sec) - i128::from(time_offset))
+                    * i128::from(NANOS_PER_SEC)
+                    + i128::from(nsec);
+                sleep_until(deadline, notif_fd, notif.id, notif.pid)
+            }
+            _ => NotifAction::Continue,
+        };
     } else {
         // timerfd_settime or timer_settime: the clock was fixed when the timer
         // was created, so look it up; it_value is at offset 16 in itimerspec.
@@ -97,6 +120,55 @@ pub(crate) fn handle_timer(notif: &SeccompNotif, time_offset: i64, notif_fd: Raw
     NotifAction::Continue
 }
 
+/// Answer a clock_nanosleep once the wall clock reaches `deadline`, in
+/// nanoseconds since the epoch. The deadline is checked against the wall clock
+/// again on every wakeup, so the sleep follows the clock if it is set, like
+/// the kernel's. As there, a signal the thread doesn't block ends the sleep
+/// with EINTR: with WAIT_KILLABLE_RECV the kernel would not deliver it before
+/// the notification is answered.
+fn sleep_until(deadline: i128, notif_fd: RawFd, id: u64, tid: u32) -> NotifAction {
+    NotifAction::Defer(Deferred::patient(async move {
+        loop {
+            let left = deadline - now_nanos();
+            if left <= 0 {
+                return NotifAction::ReturnValue(0);
+            }
+            // A killed child leaves nobody to answer.
+            if id_valid(notif_fd, id).is_err() || signal_pending(tid) {
+                return NotifAction::Errno(libc::EINTR);
+            }
+            let nap = left.min(SLEEP_CHECK.as_nanos() as i128);
+            tokio::time::sleep(Duration::from_nanos(nap as u64)).await;
+        }
+    }))
+}
+
+fn now_nanos() -> i128 {
+    match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
+/// Whether thread `tid` has a signal pending that it doesn't block.
+fn signal_pending(tid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{tid}/status"))
+        .is_ok_and(|status| unblocked_signal_pending(&status))
+}
+
+/// From a /proc/<tid>/status: a signal pending for the thread or its process
+/// that the thread doesn't block.
+fn unblocked_signal_pending(status: &str) -> bool {
+    let mask = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+            .unwrap_or(0)
+    };
+    (mask("SigPnd:") | mask("ShdPnd:")) & !mask("SigBlk:") != 0
+}
+
 /// The clock of timerfd `fd`, from the `clockid:` line of its fdinfo.
 fn timerfd_clock(pid: u32, fd: i32) -> Option<i64> {
     let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
@@ -119,6 +191,17 @@ fn parse_timer_clock(timers: &str, id: i32) -> Option<i64> {
         .take_while(|line| !line.starts_with("ID:"))
         .find_map(|line| line.strip_prefix("ClockID:"))
         .and_then(|v| v.trim().parse().ok())
+}
+
+/// Read a timespec (tv_sec, tv_nsec) from child memory at `addr`.
+fn read_timespec(notif_fd: RawFd, notif_id: u64, pid: u32, addr: u64) -> Option<(i64, i64)> {
+    let bytes = read_child_mem(notif_fd, notif_id, pid, addr, 16).ok()?;
+    if bytes.len() != 16 {
+        return None;
+    }
+    let sec = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
+    let nsec = i64::from_ne_bytes(bytes[8..].try_into().unwrap());
+    Some((sec, nsec))
 }
 
 /// Read tv_sec from child memory at `addr`, subtract `offset`, write back.
@@ -195,6 +278,26 @@ mod tests {
         assert_eq!(parse_timer_clock(timers, 1), Some(-6));
         assert_eq!(parse_timer_clock(timers, 10), Some(0));
         assert_eq!(parse_timer_clock(timers, 2), None);
+    }
+
+    #[test]
+    fn test_unblocked_signal_pending() {
+        let status = |pnd: &str, shd: &str, blk: &str| {
+            format!(
+                "Name:\tpython3\nSigQ:\t0/63432\nSigPnd:\t{pnd}\nShdPnd:\t{shd}\n\
+                 SigBlk:\t{blk}\nSigIgn:\t0000000001001000\nSigCgt:\t0000000180000202\n"
+            )
+        };
+        let none = "0000000000000000";
+        // SIGUSR1 is bit 9 (1 << (10 - 1)), SIGALRM bit 13.
+        let usr1 = "0000000000000200";
+        let alrm = "0000000000002000";
+        assert!(!unblocked_signal_pending(&status(none, none, none)));
+        assert!(unblocked_signal_pending(&status(usr1, none, none)));
+        assert!(unblocked_signal_pending(&status(none, usr1, alrm)));
+        assert!(!unblocked_signal_pending(&status(alrm, none, alrm)));
+        assert!(!unblocked_signal_pending(&status(none, alrm, alrm)));
+        assert!(!unblocked_signal_pending(""));
     }
 
     #[test]
