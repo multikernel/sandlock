@@ -486,6 +486,10 @@ def posix_timer(clock):
 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
 signal.signal(signal.SIGUSR1, lambda *_: None)
 assert time.gmtime(time.time()).tm_year == 2000
+# A deadline the kernel would refuse is still refused.
+for sec, nsec in [(-1, 0), (0, 10**9)]:
+    bad = Timespec(sec, nsec)
+    assert libc.clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, ctypes.byref(bad), None) == errno.EINVAL, (sec, nsec)
 for name, f in [('sleep', lambda: time.sleep(0.2)),
                 ('nanosleep realtime', lambda: nanosleep(CLOCK_REALTIME)),
                 ('nanosleep monotonic', lambda: nanosleep(CLOCK_MONOTONIC)),

@@ -85,7 +85,7 @@ pub(crate) fn handle_timer(notif: &SeccompNotif, time_offset: i64, notif_fd: Raw
         // deadline. One that can't be read or isn't valid goes to the kernel,
         // which fails it as it would without time_start.
         return match read_timespec(notif_fd, notif.id, notif.pid, ts_addr) {
-            Some((sec, nsec)) if (0..NANOS_PER_SEC).contains(&nsec) => {
+            Some((sec, nsec)) if sec >= 0 && (0..NANOS_PER_SEC).contains(&nsec) => {
                 let deadline = (i128::from(sec) - i128::from(time_offset))
                     * i128::from(NANOS_PER_SEC)
                     + i128::from(nsec);
