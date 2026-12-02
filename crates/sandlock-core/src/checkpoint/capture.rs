@@ -200,7 +200,7 @@ pub(crate) fn parse_proc_maps(pid: i32) -> io::Result<Vec<MemoryMap>> {
 }
 
 // ---------------------------------------------------------------------------
-// Memory capture -- process_vm_readv (scatter-gather, no file I/O)
+// Memory capture
 // ---------------------------------------------------------------------------
 
 /// Largest single region capture will dump.
@@ -295,33 +295,15 @@ fn capture_memory(pid: i32, maps: &[MemoryMap]) -> Result<Vec<MemorySegment>, Sa
 
         let mut data = vec![0u8; size];
 
-        let local_iov = libc::iovec {
-            iov_base: data.as_mut_ptr() as *mut libc::c_void,
-            iov_len: size,
-        };
-        let remote_iov = libc::iovec {
-            iov_base: map.start as *mut libc::c_void,
-            iov_len: size,
-        };
-
-        let ret = unsafe {
-            libc::process_vm_readv(
-                pid as libc::pid_t,
-                &local_iov as *const libc::iovec,
-                1,
-                &remote_iov as *const libc::iovec,
-                1,
-                0,
-            )
-        };
-
-        if ret != size as isize {
-            let why = if ret < 0 {
-                io::Error::last_os_error().to_string()
-            } else {
-                format!("read {ret} of {size} bytes")
-            };
-            return Err(refuse(format!("reading region {}: {why}", describe(map),)));
+        match crate::sys::remote_mem::read(pid as libc::pid_t, map.start, &mut data) {
+            Ok(n) if n == size => {}
+            Ok(n) => {
+                return Err(refuse(format!(
+                    "reading region {}: read {n} of {size} bytes",
+                    describe(map),
+                )))
+            }
+            Err(e) => return Err(refuse(format!("reading region {}: {e}", describe(map)))),
         }
         segments.push(MemorySegment {
             start: map.start,
