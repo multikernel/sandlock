@@ -161,32 +161,20 @@ fn relocate_above(fd: RawFd, floor: RawFd) -> io::Result<OwnedFd> {
 
 /// Write `bytes` into the stopped-at-READY child at `addr`.
 ///
-/// `process_vm_writev` can come up short on a large transfer, and it honours the
-/// target VMA's protections, which is why the stub maps every data-carrying
-/// region read/write and narrows it only after GO.
+/// The write can come up short on a large transfer, and `process_vm_writev`
+/// honours the target VMA's protections, which is why the stub maps every
+/// data-carrying region read/write and narrows it only after GO.
 fn write_child_mem(pid: i32, addr: u64, bytes: &[u8]) -> io::Result<()> {
     let mut done = 0usize;
     while done < bytes.len() {
-        let chunk = &bytes[done..];
-        let local = libc::iovec {
-            iov_base: chunk.as_ptr() as *mut libc::c_void,
-            iov_len: chunk.len(),
-        };
-        let remote = libc::iovec {
-            iov_base: (addr + done as u64) as *mut libc::c_void,
-            iov_len: chunk.len(),
-        };
-        let n = unsafe { libc::process_vm_writev(pid, &local, 1, &remote, 1, 0) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let n = crate::sys::remote_mem::write(pid, addr + done as u64, &bytes[done..])?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 format!("wrote {done} of {} bytes", bytes.len()),
             ));
         }
-        done += n as usize;
+        done += n;
     }
     Ok(())
 }

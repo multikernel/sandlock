@@ -1661,50 +1661,27 @@ fn try_set_sync_wakeup(fd: RawFd) {
 // Child memory access helpers
 // ============================================================
 
-/// Read bytes from a child process via process_vm_readv (single syscall).
 fn read_child_mem_vm(pid: u32, addr: u64, len: usize) -> Result<Vec<u8>, NotifError> {
     let mut buf = vec![0u8; len];
-    let local_iov = libc::iovec {
-        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-        iov_len: len,
-    };
-    let remote_iov = libc::iovec {
-        iov_base: addr as *mut libc::c_void,
-        iov_len: len,
-    };
-    let ret = unsafe { libc::process_vm_readv(pid as i32, &local_iov, 1, &remote_iov, 1, 0) };
-    if ret < 0 {
-        Err(NotifError::ChildMemoryRead(io::Error::last_os_error()))
-    } else {
-        buf.truncate(ret as usize);
-        Ok(buf)
-    }
+    let n = crate::sys::remote_mem::read(pid as i32, addr, &mut buf)
+        .map_err(NotifError::ChildMemoryRead)?;
+    buf.truncate(n);
+    Ok(buf)
 }
 
-/// Write bytes to a child process via process_vm_writev (single syscall).
 fn write_child_mem_vm(pid: u32, addr: u64, data: &[u8]) -> Result<(), NotifError> {
-    let local_iov = libc::iovec {
-        iov_base: data.as_ptr() as *mut libc::c_void,
-        iov_len: data.len(),
-    };
-    let remote_iov = libc::iovec {
-        iov_base: addr as *mut libc::c_void,
-        iov_len: data.len(),
-    };
-    let ret = unsafe { libc::process_vm_writev(pid as i32, &local_iov, 1, &remote_iov, 1, 0) };
-    if ret < 0 {
-        Err(NotifError::ChildMemoryRead(io::Error::last_os_error()))
-    } else if (ret as usize) < data.len() {
-        Err(NotifError::ChildMemoryRead(io::Error::new(
+    let n = crate::sys::remote_mem::write(pid as i32, addr, data)
+        .map_err(NotifError::ChildMemoryWrite)?;
+    if n < data.len() {
+        return Err(NotifError::ChildMemoryWrite(io::Error::new(
             io::ErrorKind::WriteZero,
-            format!("short write: {} of {} bytes", ret, data.len()),
-        )))
-    } else {
-        Ok(())
+            format!("short write: {} of {} bytes", n, data.len()),
+        )));
     }
+    Ok(())
 }
 
-/// Read bytes from a child process via `process_vm_readv` with TOCTOU validation.
+/// Read bytes from a child process with TOCTOU validation.
 ///
 /// Calls `id_valid` before and after the read to ensure the notification is
 /// still live (kernel did not abort or release the trapped syscall while the
@@ -1770,7 +1747,7 @@ pub fn read_child_cstr(
     String::from_utf8(result).ok()
 }
 
-/// Write bytes to a child process via `process_vm_writev` with TOCTOU validation.
+/// Write bytes to a child process with TOCTOU validation.
 ///
 /// Same TOCTOU contract as [`read_child_mem`].  Public for downstream
 /// `Handler` implementations that synthesise syscall results into
