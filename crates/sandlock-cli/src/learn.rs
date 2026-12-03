@@ -383,9 +383,13 @@ impl LearnObserver {
 
         match event.syscall.as_str() {
             "execve" | "execveat" => {
-                // event.path may be a symlink; canonical real path comes from /proc/<pid>/exe in pending_maps.
+                // event.path may be a symlink; canonicalize it like any other path.
+                // The running binary is also recorded from /proc/<pid>/exe via pending_maps.
                 if let Some(path) = event.path {
-                    self.reads.lock().unwrap().insert(path);
+                    self.reads
+                        .lock()
+                        .unwrap()
+                        .insert(canonicalize_or_keep(path, event.pid));
                 }
 
                 // When a non-leader thread calls execve, the new process runs under the TGID,

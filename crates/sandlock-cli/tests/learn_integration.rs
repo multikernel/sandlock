@@ -603,6 +603,27 @@ fn test_learn_then_run_mknod() {
     let _ = std::fs::remove_file(&fifo);
 }
 
+/// A program that re-execs itself through /proc/self/exe must get a profile
+/// that names its real binary, not the /proc link run refuses.
+#[test]
+fn test_learn_then_run_exec_proc_self_exe() {
+    let profile = tempfile::NamedTempFile::new().expect("tempfile");
+    let profile_path = profile.path().to_str().unwrap().to_owned();
+    let script = "import os, sys; os.execv('/proc/self/exe', [sys.executable, '-c', 'pass'])";
+
+    learn_then_run_script(&profile_path, script);
+
+    let profile_toml = std::fs::read_to_string(&profile_path).expect("read profile");
+    // The command itself is recorded too, so check only the grants.
+    assert!(
+        !profile_toml
+            .lines()
+            .filter(|l| l.starts_with("read =") || l.starts_with("write ="))
+            .any(|l| l.contains("/proc/self/exe")),
+        "profile grants the /proc/self/exe link:\n{profile_toml}"
+    );
+}
+
 /// A file read only through legacy open(2), as musl does, must be recorded.
 #[cfg(target_arch = "x86_64")]
 #[test]
