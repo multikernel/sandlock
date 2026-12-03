@@ -266,6 +266,84 @@ async fn test_seccomp_cow_open_directory() {
     let _ = fs::remove_dir_all(&workdir);
 }
 
+/// Creating a file in a directory midway through listing it must not return
+/// the entries already read a second time; a fresh listing shows the file.
+/// `first_write` runs before the listing starts.
+async fn listing_survives_a_create_midway(name: &str, first_write: &str) {
+    let workdir = temp_dir(name);
+    let dir = workdir.join("big");
+    fs::create_dir_all(&dir).unwrap();
+    // Enough entries that one listing takes several getdents64 calls.
+    for i in 0..5000 {
+        fs::write(dir.join(format!("file-{i:05}")), "").unwrap();
+    }
+
+    let policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read("/dev")
+        .fs_write(&workdir)
+        .workdir(&workdir)
+        .cwd(&workdir)
+        .on_exit(BranchAction::Abort)
+        .build()
+        .unwrap();
+
+    let script = format!(
+        concat!(
+            "import os\n",
+            "{}\n",
+            "it = os.scandir('big')\n",
+            "names = [next(it).name for _ in range(10)]\n",
+            "open('big/created-midway', 'w').close()\n",
+            "names += [e.name for e in it]\n",
+            "dups = len(names) - len(set(names))\n",
+            "seen = sum(n.startswith('file-') for n in set(names))\n",
+            "again = 'created-midway' in [e.name for e in os.scandir('big')]\n",
+            "print('dups=%d seen=%d again=%s' % (dups, seen, again))\n",
+        ),
+        first_write
+    );
+    let result = policy.clone().run(&["python3", "-c", &script]).await;
+    match result {
+        Ok(r) => {
+            assert!(
+                r.success(),
+                "script should succeed, stderr: {}",
+                r.stderr_str().unwrap_or("")
+            );
+            assert_eq!(
+                r.stdout_str().unwrap_or("").trim(),
+                "dups=0 seen=5000 again=True"
+            );
+        }
+        Err(e) => eprintln!("Seccomp COW midway listing test skipped: {}", e),
+    }
+
+    let _ = fs::remove_dir_all(&workdir);
+}
+
+/// The create is the first write of the run.
+#[tokio::test]
+async fn test_seccomp_cow_listing_survives_a_create_midway() {
+    listing_survives_a_create_midway("seccomp-ls-midway", "pass").await;
+}
+
+/// A write elsewhere came first, so the listing starts from the kernel and
+/// its directory changes only midway.
+#[tokio::test]
+async fn test_seccomp_cow_listing_survives_a_create_midway_after_a_write_elsewhere() {
+    listing_survives_a_create_midway(
+        "seccomp-ls-midway-elsewhere",
+        "open('elsewhere', 'w').close()",
+    )
+    .await;
+}
+
 /// An openat whose mode register is set without O_CREAT must still reach a
 /// directory that exists only in the upper layer (issue #325). openat ignores
 /// that mode; the openat2 serving the request rejected it.

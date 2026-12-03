@@ -1106,6 +1106,16 @@ impl SeccompCowBranch {
         }
     }
 
+    /// Check if listing directory `path` has to merge upper and lower: the
+    /// directory itself is staged or whited out, or a deletion inside it must
+    /// hide a lower entry. A deleted child need not leave an upper directory.
+    pub fn needs_dir_intercept(&self, path: &str) -> bool {
+        match self.safe_rel(path) {
+            Some(rel) => self.needs_read_intercept(path) || self.deleted.has_deleted_under(&rel),
+            None => false,
+        }
+    }
+
     /// Compute relative path from workdir. Returns None if path escapes.
     pub fn safe_rel(&self, path: &str) -> Option<String> {
         let rel = pathdiff::diff_paths(path, &self.workdir)?;
@@ -3984,6 +3994,59 @@ mod tests {
         assert!(!branch.needs_read_intercept(&lnk));
         branch.handle_symlink("missing-target", &lnk).unwrap();
         assert!(branch.needs_read_intercept(&lnk));
+    }
+
+    /// A write elsewhere leaves a directory's listing to the kernel.
+    #[test]
+    fn needs_dir_intercept_ignores_a_write_elsewhere() {
+        let (workdir, storage) = setup_workdir();
+        let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+        let subdir = abs(&branch, "subdir");
+
+        branch
+            .handle_open(&abs(&branch, "other.txt"), O_CREAT | O_WRONLY)
+            .unwrap();
+        assert!(branch.has_changes());
+        assert!(!branch.needs_dir_intercept(&subdir));
+    }
+
+    #[test]
+    fn needs_dir_intercept_sees_a_file_staged_inside() {
+        let (workdir, storage) = setup_workdir();
+        let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+        let subdir = abs(&branch, "subdir");
+
+        branch
+            .handle_open(&abs(&branch, "subdir/new.txt"), O_CREAT | O_WRONLY)
+            .unwrap();
+        assert!(branch.needs_dir_intercept(&subdir));
+    }
+
+    /// Deleting a lower child records a whiteout for it; the listing must
+    /// merge to hide it even if no upper directory was created.
+    #[test]
+    fn needs_dir_intercept_sees_a_deleted_child() {
+        let (workdir, storage) = setup_workdir();
+        let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+        let subdir = abs(&branch, "subdir");
+
+        branch
+            .handle_unlink(&abs(&branch, "subdir/nested.txt"), false)
+            .unwrap();
+        assert!(!branch.upper_dir().join("subdir").exists());
+        assert!(!branch.needs_read_intercept(&subdir));
+        assert!(branch.needs_dir_intercept(&subdir));
+    }
+
+    #[test]
+    fn needs_dir_intercept_sees_the_directory_deleted() {
+        let (workdir, storage) = setup_workdir();
+        fs::create_dir(workdir.path().join("emptydir")).unwrap();
+        let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+        let emptydir = abs(&branch, "emptydir");
+
+        branch.handle_unlink(&emptydir, true).unwrap();
+        assert!(branch.needs_dir_intercept(&emptydir));
     }
 
     /// Nothing outside the workdir may be mapped into the upper. `safe_rel` is

@@ -1475,7 +1475,7 @@ pub(crate) async fn handle_cow_getdents(
 
     // Compute rel_path under the global COW lock, but do not hold it
     // across the per-process lock acquired below.
-    let rel_path = {
+    let (rel_path, needs_merge) = {
         let st = cow_state.lock().await;
         let cow = match st.branch.as_ref() {
             Some(c) => c,
@@ -1486,14 +1486,16 @@ pub(crate) async fn handle_cow_getdents(
         }
         let target_path = Path::new(&target);
         if cow.matches(&target) {
-            cow.safe_rel(&target).unwrap_or_else(|| ".".to_string())
+            let rel = cow.safe_rel(&target).unwrap_or_else(|| ".".to_string());
+            (rel, cow.needs_dir_intercept(&target))
         } else if let Ok(rel) = target_path.strip_prefix(cow.upper_dir()) {
             let rel = rel.to_string_lossy();
-            if rel.is_empty() {
+            let rel = if rel.is_empty() {
                 ".".to_string()
             } else {
                 rel.into_owned()
-            }
+            };
+            (rel, true)
         } else {
             return NotifAction::Continue;
         }
@@ -1515,6 +1517,21 @@ pub(crate) async fn handle_cow_getdents(
             perproc.cow_dir_cache.remove(&child_fd);
             return NotifAction::ReturnValue(0);
         }
+    }
+
+    // An unchanged directory is the kernel's listing exactly, unless this fd
+    // is already being served from the cache: switching midway would mix
+    // kernel and merged offsets.
+    if !needs_merge && !perproc.cow_dir_cache.contains_key(&child_fd) {
+        return NotifAction::Continue;
+    }
+    // The same in the other direction: the merge starts from the first entry,
+    // so a listing the kernel has already started stays with the kernel until
+    // it is rewound or reopened.
+    if !perproc.cow_dir_cache.contains_key(&child_fd)
+        && crate::sys::fs::parse_fdinfo(pid as i32, child_fd as i32).is_ok_and(|(_, pos)| pos != 0)
+    {
+        return NotifAction::Continue;
     }
 
     // Build cache on first call.

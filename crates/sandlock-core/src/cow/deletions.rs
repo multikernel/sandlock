@@ -145,6 +145,19 @@ impl DeletionSet {
         false
     }
 
+    /// True when some deleted path lies strictly beneath directory `rel`.
+    /// An empty or "." `rel` is the workdir root, so any deletion counts.
+    pub fn has_deleted_under(&self, rel: &str) -> bool {
+        if rel.is_empty() || rel == "." {
+            return !self.entries.is_empty();
+        }
+        let prefix = format!("{}/", rel.trim_end_matches('/'));
+        self.entries
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|e| e.starts_with(&prefix))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(String::as_str)
     }
@@ -173,6 +186,33 @@ mod tests {
         assert!(!s.covers("a"));
         assert!(s.covers("a/b/c"));
         assert!(!s.covers("a/bc"));
+    }
+
+    #[test]
+    fn has_deleted_under_matches_descendants_only() {
+        let mut s = DeletionSet::create(None);
+        assert!(!s.has_deleted_under(""));
+        s.insert("d/x");
+        assert!(s.has_deleted_under("d"));
+        assert!(s.has_deleted_under("d/"));
+        assert!(!s.has_deleted_under("d/x"));
+        assert!(!s.has_deleted_under("d2"));
+        assert!(!s.has_deleted_under("e"));
+        // The workdir root sees every deletion.
+        assert!(s.has_deleted_under(""));
+        assert!(s.has_deleted_under("."));
+    }
+
+    /// Names that sort right around "d/" ('.' and '-' before '/', '0' after)
+    /// must not be mistaken for entries beneath "d".
+    #[test]
+    fn has_deleted_under_ignores_prefix_siblings() {
+        let mut s = DeletionSet::create(None);
+        s.insert("d.x");
+        s.insert("d-x");
+        s.insert("d0/x");
+        s.insert("d");
+        assert!(!s.has_deleted_under("d"));
     }
 
     #[test]

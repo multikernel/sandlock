@@ -686,6 +686,23 @@ fn encode_fh(
     Ok((hb.handle_type, hb.f_handle[..n].to_vec()))
 }
 
+/// The open flags and file offset of `fd` in process `pid`, from
+/// `/proc/<pid>/fdinfo/<fd>`.
+pub(crate) fn parse_fdinfo(pid: i32, fd: i32) -> std::io::Result<(i32, u64)> {
+    let content = std::fs::read_to_string(format!("/proc/{}/fdinfo/{}", pid, fd))?;
+    let mut flags = 0i32;
+    let mut pos = 0u64;
+    for line in content.lines() {
+        if let Some(val) = line.strip_prefix("flags:\t") {
+            flags = i32::from_str_radix(val.trim(), 8).unwrap_or(0);
+        }
+        if let Some(val) = line.strip_prefix("pos:\t") {
+            pos = val.trim().parse().unwrap_or(0);
+        }
+    }
+    Ok((flags, pos))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
