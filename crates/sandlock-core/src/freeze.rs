@@ -148,7 +148,7 @@ fn seize_and_interrupt(tid: i32) -> io::Result<SeizeOutcome> {
     let ret = unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0) };
     if ret < 0 {
         let err = io::Error::last_os_error();
-        let _ = unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, 0) };
+        release_tracee(tid);
         if err.raw_os_error() == Some(libc::ESRCH) {
             return Ok(SeizeOutcome::NotNeeded);
         }
@@ -180,7 +180,7 @@ fn seize_and_interrupt(tid: i32) -> io::Result<SeizeOutcome> {
             return Ok(SeizeOutcome::PendingStop);
         }
         if std::time::Instant::now() >= deadline {
-            let _ = unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, 0) };
+            release_tracee(tid);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("tid {tid} did not enter ptrace-stop within the freeze budget"),
@@ -194,7 +194,37 @@ fn seize_and_interrupt(tid: i32) -> io::Result<SeizeOutcome> {
 /// progress when a later task refuses to be frozen, and to release
 /// peer tasks after the kernel has re-read execve argv.
 fn detach(tid: i32) {
-    let _ = unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, 0) };
+    release_tracee(tid);
+}
+
+/// End this thread's ptrace attachment to `tid`.
+///
+/// `PTRACE_DETACH` only works on a tracee in ptrace-stop. One that died while
+/// attached is a zombie only its tracer can release: until the tracer waits
+/// for it, its real parent cannot reap it and gets no SIGCHLD, so a session
+/// reaper waiting for the last process never finishes. Waiting for it here
+/// hands it back to that parent. Bounded, for a tracee still on its way out.
+pub(crate) fn release_tracee(tid: i32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    loop {
+        if unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, 0) } == 0 {
+            return;
+        }
+        // Not stopped. If dead, this wait hands the zombie to its parent.
+        let mut status: i32 = 0;
+        let r = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
+        if r == tid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            return;
+        }
+        if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return; // not attached to this thread, or already gone
+        }
+        // Killed but not a zombie yet, or just stopped: retry.
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// Enumerate every TID in a TGID via `/proc/<tgid>/task/`. Linux

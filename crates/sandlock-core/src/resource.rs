@@ -335,7 +335,7 @@ fn process_creation_worker(
 }
 
 fn detach_traced(tid: i32) {
-    let _ = unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, 0) };
+    crate::freeze::release_tracee(tid);
 }
 
 fn wait_for_ptrace_stop(tid: i32) -> io::Result<libc::c_int> {
