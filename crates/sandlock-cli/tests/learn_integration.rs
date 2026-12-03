@@ -603,6 +603,31 @@ fn test_learn_then_run_mknod() {
     let _ = std::fs::remove_file(&fifo);
 }
 
+/// A file read only through legacy open(2), as musl does, must be recorded.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_learn_then_run_legacy_open() {
+    let profile = tempfile::NamedTempFile::new().expect("tempfile");
+    let profile_path = profile.path().to_str().unwrap().to_owned();
+    let dir = tempfile::TempDir::new_in("/var/tmp").expect("tempdir in /var/tmp");
+    let file = dir.path().join("legacy.txt");
+    std::fs::write(&file, "x").unwrap();
+    let file_str = file.to_str().unwrap();
+    let script = format!(
+        "import ctypes; libc = ctypes.CDLL(None, use_errno=True); \
+         fd = libc.syscall(2, b'{file_str}', 0); \
+         assert fd >= 0, ctypes.get_errno()"
+    );
+
+    learn_then_run_script(&profile_path, &script);
+
+    let profile_toml = std::fs::read_to_string(&profile_path).expect("read profile");
+    assert!(
+        profile_toml.contains(file_str),
+        "legacy open target missing from profile:\n{profile_toml}"
+    );
+}
+
 /// Merged profile covers paths from both learn runs.
 #[test]
 fn test_learn_then_run_merge() {
