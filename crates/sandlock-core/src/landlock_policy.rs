@@ -148,7 +148,10 @@ fn add_read_rules_around_shadowed(
             continue;
         }
         let child = path.join(name);
-        if shadowed_files().any(|f| f == child) || crate::procfs::is_supervised_proc_grant(&child) {
+        if shadowed_files().any(|f| f == child)
+            || crate::procfs::is_supervised_proc_grant(&child)
+            || crate::sysfs::is_supervised_sys_grant(&child)
+        {
             continue;
         }
         // An entry that vanished or cannot be referenced costs only itself.
@@ -489,7 +492,10 @@ fn confine_inner(
     // removes directory-only rights for non-directory paths.
     for grant in &policy.fs_writable {
         let path = grant_path(grant)?;
-        if served && crate::procfs::is_supervised_proc_grant(&path) {
+        if served
+            && (crate::procfs::is_supervised_proc_grant(&path)
+                || crate::sysfs::is_supervised_sys_grant(&path))
+        {
             continue;
         }
         if let Some(file) = open_grant(grant, &path, chroot_root)? {
@@ -504,6 +510,7 @@ fn confine_inner(
         // there is, so it stays.
         if served
             && (crate::procfs::is_supervised_proc_grant(&path)
+                || crate::sysfs::is_supervised_sys_grant(&path)
                 || shadowed_files().any(|f| f == path))
         {
             continue;
@@ -551,13 +558,13 @@ fn confine_inner(
             let _ = add_path_beneath_rule(&mut ruleset, "/dev/dri", handled_access_fs);
         }
 
-        // Read-only access to GPU sysfs/procfs
-        for path in &[
-            "/proc/driver/nvidia",
-            "/sys/bus/pci/devices",
-            "/sys/module/nvidia",
-        ] {
-            let _ = add_path_beneath_rule(&mut ruleset, path, READ_ACCESS);
+        let _ = add_path_beneath_rule(&mut ruleset, "/proc/driver/nvidia", READ_ACCESS);
+        // A supervisor serves the selected devices alone; a rule here would
+        // list every PCI device on the host.
+        if !served {
+            for path in crate::sysfs::UNSUPERVISED_GPU_GRANTS {
+                let _ = add_path_beneath_rule(&mut ruleset, path, READ_ACCESS);
+            }
         }
     }
 

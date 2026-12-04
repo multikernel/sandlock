@@ -316,6 +316,18 @@ pub(crate) async fn handle_pinned_metadata(
             }
         }
     }
+    // A descriptor the caller already holds was judged when it was opened.
+    if held_fd.is_none() && crate::sysfs::is_sysfs_path(&real) {
+        let grants = ctx
+            .policy
+            .chroot_readable
+            .iter()
+            .chain(&ctx.policy.chroot_writable)
+            .filter_map(|grant| grant.path());
+        if !ctx.policy.sysfs.stat_allowed(&real, grants) {
+            return NotifAction::Errno(libc::ENOENT);
+        }
+    }
     let resolved = real.to_string_lossy();
     if let Some(action) = net_metadata::serve_pinned(
         &request,

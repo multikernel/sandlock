@@ -2782,3 +2782,55 @@ async fn test_chroot_unix_connect_relative_outside_grant_denied() {
 
     cleanup_rootfs(&rootfs);
 }
+
+/// A mount of the host's sysfs shows the sandbox's view of it, not the host's
+/// devices (issue #261).
+#[tokio::test]
+async fn test_chroot_sys_mount_shows_the_view() {
+    let rootfs = build_test_rootfs("sys-mount-view");
+    let _ = fs::create_dir_all(rootfs.join("sys"));
+
+    let policy = minimal_exec_policy(&rootfs)
+        .fs_read("/sys")
+        .fs_mount_ro("/sys", "/sys")
+        .build()
+        .unwrap();
+
+    match policy
+        .clone()
+        .run(&["rootfs-helper", "ls", "/sys/class/net"])
+        .await
+    {
+        Ok(r) => {
+            assert!(
+                r.success(),
+                "ls /sys/class/net should succeed, stderr: {}",
+                r.stderr_str().unwrap_or("")
+            );
+            let stdout = r.stdout_str().unwrap_or("").to_string();
+            assert!(stdout.lines().any(|name| name.trim() == "lo"), "{stdout}");
+            for name in stdout.lines().map(str::trim) {
+                assert!([".", "..", "lo", ""].contains(&name), "leaked {name}");
+            }
+            for hidden in ["/sys/kernel/notes", "/sys/firmware", "/sys/block"] {
+                for cmd in ["cat", "ls", "stat"] {
+                    let r = policy
+                        .clone()
+                        .run(&["rootfs-helper", cmd, hidden])
+                        .await
+                        .unwrap();
+                    assert!(!r.success(), "{cmd} {hidden} must fail");
+                }
+            }
+            let r = policy
+                .clone()
+                .run(&["rootfs-helper", "cat", "/sys/class/net/lo/mtu"])
+                .await
+                .unwrap();
+            assert!(r.success(), "lo stays readable");
+        }
+        Err(e) => eprintln!("Chroot test skipped: {}", e),
+    }
+
+    cleanup_rootfs(&rootfs);
+}

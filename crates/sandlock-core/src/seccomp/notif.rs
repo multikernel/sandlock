@@ -706,6 +706,9 @@ fn deny_open_verdict(
         return None;
     }
     let is_write = crate::procfs::proc_open_is_write(flags);
+    if is_write && crate::sysfs::is_sysfs_path(realpath) {
+        return Some(libc::EACCES);
+    }
     let grants = || {
         let reads = (!is_write)
             .then_some(policy.chroot_readable.iter())
@@ -719,7 +722,7 @@ fn deny_open_verdict(
                 .filter_map(|grant| grant.path())
                 .any(|grant| crate::procfs::own_grant_covers(form, &grant))
         });
-    if granted {
+    if granted || policy.sysfs.implicitly_granted(realpath) {
         None
     } else {
         Some(libc::EACCES)
@@ -978,6 +981,9 @@ async fn reopen_existing_on_behalf(
     ));
     if net_entry != crate::procfs::net::NetEntry::Outside {
         return crate::procfs::net_dispatch::serve_entry(net_entry, flags, notif, ctx).await;
+    }
+    if let Some(action) = crate::sysfs::serve_open(&policy.sysfs, &probe, &realpath, flags) {
+        return action;
     }
     // The /proc and /etc handlers judged the string the child wrote; the
     // real file behind a virtual one is reached by any other spelling.
@@ -1301,6 +1307,7 @@ async fn on_behalf_open(
                     // grants it nothing.
                     let served_here = has_denied
                         || real.starts_with("/proc")
+                        || crate::sysfs::is_sysfs_path(&real)
                         || crate::procfs::virtual_file(&real.to_string_lossy(), policy).is_some();
                     if served_here {
                         reopen_existing_on_behalf(probe, real, flags, ctx, pfs, notif, notif_fd)
@@ -1360,6 +1367,7 @@ pub struct NotifPolicy {
     pub notif_wait_killable: bool,
     pub time_offset: i64,
     pub num_cpus: Option<u32>,
+    pub(crate) sysfs: crate::sysfs::SysView,
     pub chroot_root: Option<std::path::PathBuf>,
     /// Virtual paths allowed for reading under chroot (original user-specified paths).
     pub chroot_readable: Vec<crate::grant::Grant>,
@@ -1411,12 +1419,16 @@ impl NotifPolicy {
                 .any(|g| g.covers(std::path::Path::new(path)))
         };
         self.chroot_root.is_none()
-            && (self
-                .chroot_readable
-                .iter()
-                .chain(&self.chroot_writable)
-                .filter_map(|grant| grant.path())
-                .any(|p| crate::procfs::is_supervised_proc_grant(&p))
+            && (self.sysfs.serves_gpu()
+                || self
+                    .chroot_readable
+                    .iter()
+                    .chain(&self.chroot_writable)
+                    .filter_map(|grant| grant.path())
+                    .any(|p| {
+                        crate::procfs::is_supervised_proc_grant(&p)
+                            || crate::sysfs::is_supervised_sys_grant(&p)
+                    })
                 || crate::procfs::SHADOWED_ETC_FILES
                     .iter()
                     .any(|f| crate::procfs::virtual_file(f, self).is_some() && granted(f)))
