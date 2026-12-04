@@ -44,6 +44,7 @@ pub mod result;
 pub mod sandbox; // formerly `policy`; contains Sandbox + SandboxBuilder + Confinement
 pub mod seccomp;
 pub(crate) mod sys;
+pub(crate) mod sysfs;
 pub(crate) mod time;
 #[cfg(feature = "cow")]
 pub mod transaction;
