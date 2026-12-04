@@ -1,9 +1,50 @@
 //! The sandbox's view of sysfs. Everything that decides what `/sys` shows
 //! lives here, so the open, listing and metadata paths cannot disagree.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const SYS: &str = "/sys";
+
+const CPU_ROOT: &str = "/sys/devices/system/cpu";
+const NODE_ROOT: &str = "/sys/devices/system/node";
+const THP_ROOT: &str = "/sys/kernel/mm/transparent_hugepage";
+const LO_ROOT: &str = "/sys/devices/virtual/net/lo";
+const NET_CLASS: &str = "/sys/class/net";
+const NVIDIA_MODULE: &str = "/sys/module/nvidia";
+
+const HOST_ROOTS: &[&str] = &[CPU_ROOT, NODE_ROOT, THP_ROOT, LO_ROOT];
+
+const CPU_COUNT_FILES: &[&str] = &["online", "possible", "present"];
+
+const CPU_LIST_FILES: &[&str] = &[
+    "core_cpus_list",
+    "thread_siblings_list",
+    "core_siblings_list",
+    "package_cpus_list",
+    "die_cpus_list",
+    "cluster_cpus_list",
+    "shared_cpu_list",
+];
+
+const CPU_MASK_FILES: &[&str] = &[
+    "core_cpus",
+    "thread_siblings",
+    "core_siblings",
+    "package_cpus",
+    "die_cpus",
+    "cluster_cpus",
+    "shared_cpu_map",
+];
+
+// The per-node memory files are left out: they would contradict the
+// virtual /proc/meminfo.
+const NODE_FILES: &[&str] = &[
+    "online",
+    "possible",
+    "has_cpu",
+    "has_memory",
+    "has_normal_memory",
+];
 
 /// True for `/sys` and everything beneath it.
 pub(crate) fn is_sysfs_path(path: &Path) -> bool {
@@ -19,12 +60,373 @@ pub(crate) fn generate_cpu_list(num_cpus: u32) -> Vec<u8> {
 }
 
 pub(crate) fn cpu_id(name: &str) -> Option<u32> {
-    name.strip_prefix("cpu")?.parse().ok()
+    numbered(name, "cpu")
+}
+
+fn numbered(name: &str, prefix: &str) -> Option<u32> {
+    name.strip_prefix(prefix)?.parse().ok()
+}
+
+/// What a sysfs object is to the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SysEntry {
+    /// Does not exist, by any name.
+    Hidden,
+    /// A directory on the way to something visible; its own files are hidden.
+    Ancestor,
+    /// The host's object, as it is.
+    Host,
+    Generated(SysFile),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SysFile {
+    CpuList,
+    Empty,
+    Zero,
+    ClampList,
+    ClampMask,
+}
+
+/// The parts of sysfs one sandbox may see. Default-deny: a path no rule
+/// names is hidden, so a kernel that grows a new tree leaks nothing.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SysView {
+    num_cpus: Option<u32>,
+    /// Real PCI directories of the selected GPUs; `None` without a GPU policy.
+    gpu_roots: Option<Vec<PathBuf>>,
+}
+
+impl SysView {
+    pub(crate) fn new(num_cpus: Option<u32>, gpu_roots: Option<Vec<PathBuf>>) -> Self {
+        Self {
+            // A zero count is served as one CPU everywhere else too.
+            num_cpus: num_cpus.map(|n| n.max(1)),
+            gpu_roots,
+        }
+    }
+
+    fn gpu_roots(&self) -> impl Iterator<Item = &Path> {
+        let module = self.gpu_roots.as_ref().map(|_| Path::new(NVIDIA_MODULE));
+        self.gpu_roots
+            .iter()
+            .flatten()
+            .map(PathBuf::as_path)
+            .chain(module)
+    }
+
+    fn roots(&self) -> impl Iterator<Item = &Path> {
+        HOST_ROOTS
+            .iter()
+            .map(|root| Path::new(*root))
+            .chain(self.gpu_roots())
+    }
+
+    /// Directories that hold only links into the roots. No root lies beneath
+    /// their real path, so the ancestor rule alone would hide them.
+    fn link_dirs(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(Path::new(NET_CLASS))
+    }
+
+    /// Judge the real path of a pinned object. The string a task wrote says
+    /// nothing: a link or a `..` walk gives the same object another name.
+    pub(crate) fn classify(&self, real: &Path) -> SysEntry {
+        if !is_sysfs_path(real) {
+            return SysEntry::Hidden;
+        }
+        if self
+            .roots()
+            .any(|root| root != real && root.starts_with(real))
+            || self.link_dirs().any(|dir| dir.starts_with(real))
+        {
+            return SysEntry::Ancestor;
+        }
+        let parts_under = |root: &str| {
+            real.strip_prefix(root)
+                .ok()?
+                .iter()
+                .map(|part| part.to_str())
+                .collect::<Option<Vec<&str>>>()
+        };
+        if let Some(parts) = parts_under(CPU_ROOT) {
+            return self.classify_cpu(&parts);
+        }
+        if let Some(parts) = parts_under(NODE_ROOT) {
+            return self.classify_node(&parts);
+        }
+        if real.starts_with(THP_ROOT) {
+            return SysEntry::Host;
+        }
+        if let Some(parts) = parts_under(LO_ROOT) {
+            return match parts.as_slice() {
+                // The synthetic /proc/net/dev reports no traffic either.
+                ["statistics", _] => SysEntry::Generated(SysFile::Zero),
+                _ => SysEntry::Host,
+            };
+        }
+        for root in self.gpu_roots() {
+            if let Ok(rest) = real.strip_prefix(root) {
+                return if rest.iter().any(|part| part == "net") {
+                    SysEntry::Hidden
+                } else {
+                    SysEntry::Host
+                };
+            }
+        }
+        SysEntry::Hidden
+    }
+
+    fn classify_cpu(&self, parts: &[&str]) -> SysEntry {
+        let Some(num_cpus) = self.num_cpus else {
+            return SysEntry::Host;
+        };
+        let id = match parts {
+            ["cpufreq", policy, ..] => numbered(policy, "policy"),
+            [cpu, ..] => cpu_id(cpu),
+            [] => None,
+        };
+        if id.is_some_and(|id| id >= num_cpus) {
+            return SysEntry::Hidden;
+        }
+        match parts {
+            [name] if CPU_COUNT_FILES.contains(name) => SysEntry::Generated(SysFile::CpuList),
+            ["offline"] => SysEntry::Generated(SysFile::Empty),
+            [.., name] if CPU_LIST_FILES.contains(name) => SysEntry::Generated(SysFile::ClampList),
+            [.., name] if CPU_MASK_FILES.contains(name) => SysEntry::Generated(SysFile::ClampMask),
+            _ => SysEntry::Host,
+        }
+    }
+
+    fn classify_node(&self, parts: &[&str]) -> SysEntry {
+        let clamped = |file| match self.num_cpus {
+            Some(_) => SysEntry::Generated(file),
+            None => SysEntry::Host,
+        };
+        match parts {
+            [] => SysEntry::Host,
+            [name] if NODE_FILES.contains(name) => SysEntry::Host,
+            [node, rest @ ..] if numbered(node, "node").is_some() => match rest {
+                [] | ["distance"] => SysEntry::Host,
+                ["cpulist"] => clamped(SysFile::ClampList),
+                ["cpumap"] => clamped(SysFile::ClampMask),
+                _ => SysEntry::Hidden,
+            },
+            _ => SysEntry::Hidden,
+        }
+    }
+
+    /// A GPU policy grants its devices without a grant naming them.
+    pub(crate) fn implicitly_granted(&self, real: &Path) -> bool {
+        self.gpu_roots()
+            .any(|root| real.starts_with(root) || root.starts_with(real))
+    }
+}
+
+/// Drop from a kernel CPU list the CPUs the sandbox does not have.
+pub(crate) fn clamp_cpu_list(host: &str, num_cpus: u32) -> String {
+    use std::cmp::Ordering;
+    let ranges: Vec<String> = host
+        .trim()
+        .split(',')
+        .filter_map(|range| {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            let first: u32 = first.trim().parse().ok()?;
+            let last = last
+                .trim()
+                .parse::<u32>()
+                .ok()?
+                .min(num_cpus.checked_sub(1)?);
+            match first.cmp(&last) {
+                Ordering::Greater => None,
+                Ordering::Equal => Some(first.to_string()),
+                Ordering::Less => Some(format!("{first}-{last}")),
+            }
+        })
+        .collect();
+    ranges.join(",") + "\n"
+}
+
+/// Clear from a kernel CPU mask the CPUs the sandbox does not have, keeping
+/// the host's width and grouping.
+pub(crate) fn clamp_cpu_mask(host: &str, num_cpus: u32) -> String {
+    let mut digits = 0u32;
+    let mut clamped: Vec<char> = host
+        .trim_end()
+        .chars()
+        .rev()
+        .map(|c| {
+            let Some(value) = c.to_digit(16) else {
+                return c;
+            };
+            let lowest = digits.saturating_mul(4);
+            digits += 1;
+            let keep = (0..4u32)
+                .filter(|bit| lowest.saturating_add(*bit) < num_cpus)
+                .fold(0, |mask, bit| mask | 1 << bit);
+            char::from_digit(value & keep, 16).unwrap_or('0')
+        })
+        .collect();
+    clamped.reverse();
+    clamped.into_iter().collect::<String>() + "\n"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(num_cpus: Option<u32>) -> SysView {
+        SysView::new(num_cpus, None)
+    }
+
+    #[test]
+    fn classify_roots_and_ancestors() {
+        let v = view(Some(2));
+        for p in [
+            "/sys",
+            "/sys/devices",
+            "/sys/devices/system",
+            "/sys/class",
+            "/sys/class/net",
+            "/sys/kernel",
+            "/sys/kernel/mm",
+            "/sys/devices/virtual",
+            "/sys/devices/virtual/net",
+        ] {
+            assert_eq!(v.classify(Path::new(p)), SysEntry::Ancestor, "{p}");
+        }
+        for p in [
+            "/sys/devices/system/cpu",
+            "/sys/devices/system/cpu/cpu1/topology/core_id",
+            "/sys/devices/system/cpu/cpufreq/policy1/scaling_cur_freq",
+            "/sys/devices/system/node/node0/distance",
+            "/sys/kernel/mm/transparent_hugepage/enabled",
+            "/sys/devices/virtual/net/lo/mtu",
+        ] {
+            assert_eq!(v.classify(Path::new(p)), SysEntry::Host, "{p}");
+        }
+    }
+
+    #[test]
+    fn classify_hidden() {
+        let v = view(Some(2));
+        for p in [
+            "/sys/firmware",
+            "/sys/kernel/security",
+            "/sys/kernel/notes",
+            "/sys/block",
+            "/sys/fs/cgroup",
+            "/sys/class/thermal",
+            "/sys/devices/virtual/net/docker0",
+            "/sys/devices/pci0000:00",
+            "/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.0/net/enp2s0",
+            "/sys/devices/system/cpu/cpu2",
+            "/sys/devices/system/cpu/cpufreq/policy2/scaling_cur_freq",
+            "/sys/devices/system/node/node0/meminfo",
+            "/sys/bus",
+            "/sys/module",
+            "/sysfoo",
+            "/sys/devices/system/cpufoo",
+            "/sys/class/network",
+        ] {
+            assert_eq!(v.classify(Path::new(p)), SysEntry::Hidden, "{p}");
+        }
+    }
+
+    #[test]
+    fn classify_generated() {
+        let v = view(Some(2));
+        let g = |p: &str| v.classify(Path::new(p));
+        assert_eq!(
+            g("/sys/devices/system/cpu/online"),
+            SysEntry::Generated(SysFile::CpuList)
+        );
+        assert_eq!(
+            g("/sys/devices/system/cpu/offline"),
+            SysEntry::Generated(SysFile::Empty)
+        );
+        assert_eq!(
+            g("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list"),
+            SysEntry::Generated(SysFile::ClampList)
+        );
+        assert_eq!(
+            g("/sys/devices/system/cpu/cpu0/cache/index0/shared_cpu_map"),
+            SysEntry::Generated(SysFile::ClampMask)
+        );
+        assert_eq!(
+            g("/sys/devices/system/node/node0/cpulist"),
+            SysEntry::Generated(SysFile::ClampList)
+        );
+        assert_eq!(
+            g("/sys/devices/virtual/net/lo/statistics/rx_bytes"),
+            SysEntry::Generated(SysFile::Zero)
+        );
+    }
+
+    #[test]
+    fn classify_without_cpu_cap_passes_host_through() {
+        let v = view(None);
+        for p in [
+            "/sys/devices/system/cpu/online",
+            "/sys/devices/system/cpu/cpu63",
+            "/sys/devices/system/node/node0/cpulist",
+        ] {
+            assert_eq!(v.classify(Path::new(p)), SysEntry::Host, "{p}");
+        }
+    }
+
+    #[test]
+    fn classify_cap_above_host_cpus() {
+        let v = view(Some(4096));
+        assert_eq!(
+            v.classify(Path::new("/sys/devices/system/cpu/cpu63")),
+            SysEntry::Host
+        );
+        assert_eq!(clamp_cpu_list("0-11\n", 4096), "0-11\n");
+        assert_eq!(clamp_cpu_mask("fff\n", 4096), "fff\n");
+    }
+
+    #[test]
+    fn classify_gpu_roots() {
+        let root = PathBuf::from("/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0");
+        let v = SysView::new(None, Some(vec![root.clone()]));
+        assert_eq!(v.classify(&root.join("vendor")), SysEntry::Host);
+        assert_eq!(v.classify(&root.join("net/eth9")), SysEntry::Hidden);
+        assert_eq!(
+            v.classify(Path::new("/sys/devices/pci0000:00/0000:00:01.0")),
+            SysEntry::Ancestor
+        );
+        assert_eq!(
+            v.classify(Path::new("/sys/devices/pci0000:00/0000:00:01.0/vendor")),
+            SysEntry::Hidden
+        );
+        assert_eq!(
+            v.classify(Path::new("/sys/module/nvidia/version")),
+            SysEntry::Host
+        );
+        assert_eq!(v.classify(Path::new("/sys/module")), SysEntry::Ancestor);
+        assert!(v.implicitly_granted(&root.join("vendor")));
+        assert!(v.implicitly_granted(Path::new("/sys/devices")));
+        assert!(!v.implicitly_granted(Path::new("/sys/devices/system/cpu")));
+        assert!(!view(None).implicitly_granted(Path::new("/sys")));
+    }
+
+    #[test]
+    fn clamp() {
+        assert_eq!(clamp_cpu_list("0-11\n", 2), "0-1\n");
+        assert_eq!(clamp_cpu_list("0,6\n", 2), "0\n");
+        assert_eq!(clamp_cpu_list("4-7\n", 2), "\n");
+        assert_eq!(clamp_cpu_list("0-3\n", 64), "0-3\n");
+        assert_eq!(clamp_cpu_mask("fff\n", 2), "003\n");
+        assert_eq!(
+            clamp_cpu_mask("00000000,00000fff\n", 2),
+            "00000000,00000003\n"
+        );
+        assert_eq!(
+            clamp_cpu_mask("ffffffff,ffffffff\n", 33),
+            "00000001,ffffffff\n"
+        );
+        assert_eq!(clamp_cpu_mask("f\n", 64), "f\n");
+    }
 
     #[test]
     fn test_is_sysfs_path() {
