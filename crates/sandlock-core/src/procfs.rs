@@ -1521,15 +1521,15 @@ fn read_filtered_dirents(
 }
 
 // ============================================================
-// handle_getdents — PID and CPU filtering
+// handle_getdents — PID and sysfs filtering
 // ============================================================
 
 enum ListingFilter {
     Pids,
-    Cpus(u32),
+    Sysfs,
 }
 
-/// Filter PID and CPU directory entries while preserving the kernel's stream.
+/// Filter PID and sysfs directory entries while preserving the kernel's stream.
 pub(crate) async fn handle_getdents(
     notif: &SeccompNotif,
     ctx: &SupervisorCtx,
@@ -1543,9 +1543,9 @@ pub(crate) async fn handle_getdents(
         Ok(t) => t,
         Err(e) => return NotifAction::Errno(e.raw_os_error().unwrap_or(libc::EIO)),
     };
-    let filter = match (target.to_str(), ctx.policy.num_cpus) {
-        (Some("/proc"), _) => ListingFilter::Pids,
-        (Some("/sys/devices/system/cpu"), Some(n)) => ListingFilter::Cpus(n),
+    let filter = match target.to_str() {
+        Some("/proc") => ListingFilter::Pids,
+        _ if crate::sysfs::is_sysfs_path(&target) => ListingFilter::Sysfs,
         _ => return NotifAction::Continue,
     };
 
@@ -1586,7 +1586,7 @@ pub(crate) async fn handle_getdents(
             count,
             |name| match filter {
                 ListingFilter::Pids => name.parse::<i32>().map_or(true, |pid| pids.contains(&pid)),
-                ListingFilter::Cpus(n) => crate::sysfs::cpu_id(name).map_or(true, |id| id < n),
+                ListingFilter::Sysfs => ctx.policy.sysfs.lists(&target, name),
             },
         )
         .and_then(|data| {
