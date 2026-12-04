@@ -70,7 +70,7 @@ pub(crate) fn generate_cpu_list(num_cpus: u32) -> Vec<u8> {
     }
 }
 
-pub(crate) fn cpu_id(name: &str) -> Option<u32> {
+fn cpu_id(name: &str) -> Option<u32> {
     numbered(name, "cpu")
 }
 
@@ -237,6 +237,11 @@ impl SysView {
             Ok(target) => self.classify(&target),
             Err(_) => SysEntry::Hidden,
         }
+    }
+
+    /// Whether a listing of `dir` shows `name`: only what can be reached.
+    pub(crate) fn lists(&self, dir: &Path, name: &str) -> bool {
+        name == "." || name == ".." || self.verdict(&dir.join(name)) != SysEntry::Hidden
     }
 
     fn render(&self, file: SysFile, probe: &OwnedFd) -> std::io::Result<Vec<u8>> {

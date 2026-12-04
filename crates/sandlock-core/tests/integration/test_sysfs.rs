@@ -133,3 +133,41 @@ async fn narrow_grant_narrows_the_view() {
     let (ok, _) = sh(&policy, "cat /sys/kernel/mm/transparent_hugepage/enabled").await;
     assert!(!ok);
 }
+
+#[tokio::test]
+async fn listings_show_only_the_view() {
+    let policy = base().num_cpus(2).build().unwrap();
+    for (dir, want) in [
+        ("/sys/class/net", "lo"),
+        ("/sys/class", "net"),
+        ("/sys/devices/virtual", "net"),
+        ("/sys/devices/virtual/net", "lo"),
+    ] {
+        let (ok, out) = sh(&policy, &format!("ls {dir}")).await;
+        assert!(ok, "ls {dir}");
+        assert_eq!(out, want, "ls {dir}");
+    }
+    let (ok, out) = sh(&policy, "ls /sys").await;
+    assert!(ok);
+    assert!(out.lines().any(|name| name == "devices"), "got: {out}");
+    for name in out.lines() {
+        assert!(["class", "devices", "kernel"].contains(&name), "{name}");
+    }
+    let (ok, out) = sh(&policy, "ls /sys/devices/system/cpu | grep -c '^cpu[0-9]'").await;
+    assert!(ok);
+    assert_eq!(out, "2");
+}
+
+/// A hidden or dangling link left in a listing would fail its stat here.
+#[tokio::test]
+async fn every_listed_entry_resolves() {
+    let policy = base().build().unwrap();
+    let script = concat!(
+        "for d in /sys /sys/class /sys/devices /sys/devices/system/cpu/cpu0 ",
+        "/sys/devices/virtual/net/lo; do ",
+        "for e in $d/*; do [ -e $e ] || echo $e; done; done",
+    );
+    let (ok, out) = sh(&policy, script).await;
+    assert!(ok);
+    assert_eq!(out, "");
+}
