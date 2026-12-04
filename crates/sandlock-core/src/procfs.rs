@@ -216,7 +216,7 @@ pub(crate) async fn render_virtual_file(
     };
     match file {
         VirtualFile::CpuInfo => generate_cpuinfo(policy.num_cpus.unwrap_or(1)),
-        VirtualFile::CpuList => generate_cpu_list(policy.num_cpus.unwrap_or(1)),
+        VirtualFile::CpuList => crate::sysfs::generate_cpu_list(policy.num_cpus.unwrap_or(1)),
         VirtualFile::Stat => {
             let real = std::fs::read_to_string("/proc/stat").unwrap_or_default();
             filter_proc_stat(&real, policy.num_cpus, policy.time_offset)
@@ -261,14 +261,6 @@ pub(crate) async fn render_virtual_file(
         VirtualFile::Arch => uts_line(&policy.uname.machine),
         VirtualFile::DomainName => uts_line(&policy.uname.domainname),
         VirtualFile::ProcVersion => proc_version(&host_utsname(), &policy.uname).into_bytes(),
-    }
-}
-
-/// A sysfs CPU list (`0` or `0-N`) naming the first `num_cpus` CPUs.
-pub(crate) fn generate_cpu_list(num_cpus: u32) -> Vec<u8> {
-    match num_cpus {
-        0 | 1 => b"0\n".to_vec(),
-        n => format!("0-{}\n", n - 1).into_bytes(),
     }
 }
 
@@ -1582,10 +1574,6 @@ enum ListingFilter {
     Cpus(u32),
 }
 
-fn sysfs_cpu_id(name: &str) -> Option<u32> {
-    name.strip_prefix("cpu")?.parse().ok()
-}
-
 /// Filter PID and CPU directory entries while preserving the kernel's stream.
 pub(crate) async fn handle_getdents(
     notif: &SeccompNotif,
@@ -1643,7 +1631,7 @@ pub(crate) async fn handle_getdents(
             count,
             |name| match filter {
                 ListingFilter::Pids => name.parse::<i32>().map_or(true, |pid| pids.contains(&pid)),
-                ListingFilter::Cpus(n) => sysfs_cpu_id(name).map_or(true, |id| id < n),
+                ListingFilter::Cpus(n) => crate::sysfs::cpu_id(name).map_or(true, |id| id < n),
             },
         )
         .and_then(|data| {
@@ -1943,12 +1931,6 @@ mod tests {
             String::from_utf8(filter_proc_stat(real, None, -1000)).unwrap(),
             "cpu  6 0 9\ncpu0 6 0 9\nbtime 1699999000\nprocesses 5\n"
         );
-    }
-
-    #[test]
-    fn test_generate_cpu_list() {
-        assert_eq!(generate_cpu_list(1), b"0\n");
-        assert_eq!(generate_cpu_list(4), b"0-3\n");
     }
 
     #[test]
@@ -2343,12 +2325,5 @@ mod tests {
                     .is_empty()
             );
         }
-    }
-
-    #[test]
-    fn test_sysfs_cpu_id() {
-        assert_eq!(sysfs_cpu_id("cpu12"), Some(12));
-        assert_eq!(sysfs_cpu_id("cpufreq"), None);
-        assert_eq!(sysfs_cpu_id("online"), None);
     }
 }
