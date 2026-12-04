@@ -57,9 +57,6 @@ const SENSITIVE_PATHS: &[&str] = &[
     "/proc/keys",
     "/proc/key-users",
     "/proc/sysrq-trigger",
-    "/sys/class/net",
-    "/sys/firmware",
-    "/sys/kernel/security",
 ];
 
 /// Returns true for paths that should be denied access.
@@ -136,7 +133,6 @@ pub(crate) const SHADOWED_ETC_FILES: &[&str] = &["/etc/hostname", "/etc/hosts"];
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum VirtualFile {
     CpuInfo,
-    CpuList,
     Stat,
     MemInfo,
     Uptime,
@@ -164,15 +160,6 @@ pub(crate) fn virtual_file(path: &str, policy: &NotifPolicy) -> Option<VirtualFi
         "/proc/cpuinfo" if policy.num_cpus.is_some() => VirtualFile::CpuInfo,
         "/proc/stat" if policy.num_cpus.is_some() || policy.features.time_start => {
             VirtualFile::Stat
-        }
-        // glibc's sysconf(_SC_NPROCESSORS_ONLN/CONF) counts these, not the
-        // affinity mask, so `make -j$(getconf _NPROCESSORS_ONLN)` sees them.
-        "/sys/devices/system/cpu/online"
-        | "/sys/devices/system/cpu/possible"
-        | "/sys/devices/system/cpu/present"
-            if policy.num_cpus.is_some() =>
-        {
-            VirtualFile::CpuList
         }
         "/proc/meminfo" if policy.max_memory_bytes > 0 => VirtualFile::MemInfo,
         "/proc/uptime" => VirtualFile::Uptime,
@@ -216,7 +203,6 @@ pub(crate) async fn render_virtual_file(
     };
     match file {
         VirtualFile::CpuInfo => generate_cpuinfo(policy.num_cpus.unwrap_or(1)),
-        VirtualFile::CpuList => crate::sysfs::generate_cpu_list(policy.num_cpus.unwrap_or(1)),
         VirtualFile::Stat => {
             let real = std::fs::read_to_string("/proc/stat").unwrap_or_default();
             filter_proc_stat(&real, policy.num_cpus, policy.time_offset)
@@ -682,7 +668,7 @@ pub(crate) async fn handle_proc_open(
 
     // The /etc shims are handlers of their own, ordered around the chroot
     // handler so that its grant check comes first.
-    if path.starts_with("/proc/") || path.starts_with("/sys/") {
+    if path.starts_with("/proc/") {
         if let Some(file) = virtual_file(path, policy) {
             let content = render_virtual_file(file, processes, resource, policy).await;
             return inject_memfd(&content, open.args.flags);
@@ -1637,16 +1623,10 @@ mod tests {
         assert!(is_sensitive_proc("/proc/keys"));
         assert!(is_sensitive_proc("/proc/key-users"));
         assert!(is_sensitive_proc("/proc/sysrq-trigger"));
-        assert!(is_sensitive_proc("/sys/firmware"));
-        assert!(is_sensitive_proc("/sys/firmware/efi"));
-        assert!(is_sensitive_proc("/sys/kernel/security"));
-        assert!(is_sensitive_proc("/sys/kernel/security/apparmor"));
 
         assert!(!is_sensitive_proc("/proc/cpuinfo"));
         assert!(!is_sensitive_proc("/proc/meminfo"));
         assert!(!is_sensitive_proc("/proc/1/status"));
-        assert!(is_sensitive_proc("/sys/class/net"));
-        assert!(is_sensitive_proc("/sys/class/net/eth0"));
     }
 
     #[test]

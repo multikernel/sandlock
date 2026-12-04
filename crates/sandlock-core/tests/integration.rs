@@ -21,6 +21,9 @@ mod test_procfs;
 #[path = "integration/test_proc_net.rs"]
 mod test_proc_net;
 
+#[path = "integration/test_sysfs.rs"]
+mod test_sysfs;
+
 #[path = "integration/test_port_remap.rs"]
 mod test_port_remap;
 
