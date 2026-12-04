@@ -82,6 +82,8 @@ pub(crate) struct ChrootCtx<'a> {
     /// Per-process supervisor state, for handlers that track the caller's
     /// filesystem context rather than just resolving one path.
     pub processes: &'a Arc<ProcessIndex>,
+    /// A mount can bring the host's sysfs into the root.
+    pub sysfs: &'a crate::sysfs::SysView,
 }
 
 impl<'a> ChrootCtx<'a> {
@@ -101,6 +103,7 @@ impl<'a> ChrootCtx<'a> {
             mounts: &policy.chroot_mounts,
             mount_ro: &policy.chroot_mount_ro,
             processes,
+            sysfs: &policy.sysfs,
         }
     }
 }
@@ -678,6 +681,10 @@ pub(crate) async fn handle_chroot_open(
         }
     } else if !ctx.can_read(&virtual_path) {
         return NotifAction::Errno(libc::EACCES);
+    }
+
+    if let Some(action) = crate::sysfs::serve_host_open(ctx.sysfs, &host_path, flags) {
+        return action;
     }
 
     // openat2 rejects a non-zero mode unless O_CREAT/O_TMPFILE is set (stricter
@@ -1957,6 +1964,10 @@ pub(crate) async fn handle_chroot_stat(
     if !ctx.can_read(&vp) {
         return NotifAction::Errno(libc::EACCES);
     }
+    let follow = (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0;
+    if ctx.sysfs.hides_host_path(&host_path, follow) {
+        return NotifAction::Errno(libc::ENOENT);
+    }
 
     let real_path = match cow_resolve(cow_state, &host_path).await {
         Ok(p) => p,
@@ -2012,6 +2023,12 @@ pub(crate) async fn handle_chroot_statx(
     };
     if !ctx.can_read(&vp) {
         return NotifAction::Errno(libc::EACCES);
+    }
+    if ctx
+        .sysfs
+        .hides_host_path(&host_path, (flags & libc::AT_SYMLINK_NOFOLLOW) == 0)
+    {
+        return NotifAction::Errno(libc::ENOENT);
     }
 
     let real_path = match cow_resolve(cow_state, &host_path).await {
@@ -2158,6 +2175,9 @@ pub(crate) async fn handle_chroot_readlink(
         Some(r) => r,
         None => return NotifAction::Errno(libc::EACCES),
     };
+    if ctx.sysfs.hides_host_path(&host_path, false) {
+        return NotifAction::Errno(libc::ENOENT);
+    }
 
     // COW
     {
@@ -3028,6 +3048,7 @@ mod mount_ro_tests {
             mounts,
             mount_ro,
             processes,
+            sysfs: Box::leak(Box::default()),
         }
     }
 
