@@ -558,13 +558,13 @@ fn confine_inner(
             let _ = add_path_beneath_rule(&mut ruleset, "/dev/dri", handled_access_fs);
         }
 
-        // Read-only access to GPU sysfs/procfs
-        for path in &[
-            "/proc/driver/nvidia",
-            "/sys/bus/pci/devices",
-            "/sys/module/nvidia",
-        ] {
-            let _ = add_path_beneath_rule(&mut ruleset, path, READ_ACCESS);
+        let _ = add_path_beneath_rule(&mut ruleset, "/proc/driver/nvidia", READ_ACCESS);
+        // A supervisor serves the selected devices alone; a rule here would
+        // list every PCI device on the host.
+        if !served {
+            for path in crate::sysfs::UNSUPERVISED_GPU_GRANTS {
+                let _ = add_path_beneath_rule(&mut ruleset, path, READ_ACCESS);
+            }
         }
     }
 

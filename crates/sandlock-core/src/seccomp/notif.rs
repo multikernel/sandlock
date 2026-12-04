@@ -1419,15 +1419,16 @@ impl NotifPolicy {
                 .any(|g| g.covers(std::path::Path::new(path)))
         };
         self.chroot_root.is_none()
-            && (self
-                .chroot_readable
-                .iter()
-                .chain(&self.chroot_writable)
-                .filter_map(|grant| grant.path())
-                .any(|p| {
-                    crate::procfs::is_supervised_proc_grant(&p)
-                        || crate::sysfs::is_supervised_sys_grant(&p)
-                })
+            && (self.sysfs.serves_gpu()
+                || self
+                    .chroot_readable
+                    .iter()
+                    .chain(&self.chroot_writable)
+                    .filter_map(|grant| grant.path())
+                    .any(|p| {
+                        crate::procfs::is_supervised_proc_grant(&p)
+                            || crate::sysfs::is_supervised_sys_grant(&p)
+                    })
                 || crate::procfs::SHADOWED_ETC_FILES
                     .iter()
                     .any(|f| crate::procfs::virtual_file(f, self).is_some() && granted(f)))

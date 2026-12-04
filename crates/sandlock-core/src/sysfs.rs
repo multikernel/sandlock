@@ -15,6 +15,12 @@ const LO_ROOT: &str = "/sys/devices/virtual/net/lo";
 const NET_CLASS: &str = "/sys/class/net";
 const NVIDIA_MODULE: &str = "/sys/module/nvidia";
 
+const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+const NVIDIA_GPUS: &str = "/proc/driver/nvidia/gpus";
+
+/// What a GPU policy grants where nothing can serve a narrower view.
+pub(crate) const UNSUPERVISED_GPU_GRANTS: &[&str] = &[PCI_DEVICES, NVIDIA_MODULE];
+
 const HOST_ROOTS: &[&str] = &[CPU_ROOT, NODE_ROOT, THP_ROOT, LO_ROOT];
 
 // glibc's sysconf(_SC_NPROCESSORS_ONLN/CONF) counts these, not the affinity
@@ -136,7 +142,8 @@ impl SysView {
     /// Directories that hold only links into the roots. No root lies beneath
     /// their real path, so the ancestor rule alone would hide them.
     fn link_dirs(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(Path::new(NET_CLASS))
+        let pci = self.gpu_roots.as_ref().map(|_| Path::new(PCI_DEVICES));
+        std::iter::once(Path::new(NET_CLASS)).chain(pci)
     }
 
     /// Judge the real path of a pinned object. The string a task wrote says
@@ -275,11 +282,43 @@ impl SysView {
         })
     }
 
+    pub(crate) fn serves_gpu(&self) -> bool {
+        self.gpu_roots.is_some()
+    }
+
     /// A GPU policy grants its devices without a grant naming them.
     pub(crate) fn implicitly_granted(&self, real: &Path) -> bool {
+        let pci = self.gpu_roots.as_ref().map(|_| Path::new(PCI_DEVICES));
         self.gpu_roots()
+            .chain(pci)
             .any(|root| real.starts_with(root) || root.starts_with(real))
     }
+}
+
+fn device_minor(information: &str) -> Option<u32> {
+    information
+        .lines()
+        .find_map(|line| line.strip_prefix("Device Minor:")?.trim().parse().ok())
+}
+
+/// Real PCI directories of the GPUs `devices` selects by /dev/nvidiaN index;
+/// an empty selection means every GPU, as it does for the device nodes.
+pub(crate) fn gpu_roots(devices: &[u32]) -> Vec<PathBuf> {
+    let Ok(gpus) = std::fs::read_dir(NVIDIA_GPUS) else {
+        return Vec::new();
+    };
+    gpus.flatten()
+        .filter_map(|gpu| {
+            let information = std::fs::read_to_string(gpu.path().join("information")).ok()?;
+            let minor = device_minor(&information)?;
+            if !devices.is_empty() && !devices.contains(&minor) {
+                return None;
+            }
+            // The bus directory holds links; the device lives under /sys/devices.
+            std::fs::canonicalize(Path::new(PCI_DEVICES).join(gpu.file_name())).ok()
+        })
+        .filter(|root| is_sysfs_path(root))
+        .collect()
 }
 
 /// Answer an open that landed on sysfs, where the view has something to
@@ -487,10 +526,39 @@ mod tests {
             SysEntry::Host
         );
         assert_eq!(v.classify(Path::new("/sys/module")), SysEntry::Ancestor);
+        for p in ["/sys/bus", "/sys/bus/pci", "/sys/bus/pci/devices"] {
+            assert_eq!(v.classify(Path::new(p)), SysEntry::Ancestor, "{p}");
+            assert!(v.implicitly_granted(Path::new(p)), "{p}");
+        }
+        assert_eq!(
+            v.classify(Path::new("/sys/bus/pci/drivers")),
+            SysEntry::Hidden
+        );
+        assert_eq!(
+            view(None).classify(Path::new("/sys/bus/pci/devices")),
+            SysEntry::Hidden
+        );
         assert!(v.implicitly_granted(&root.join("vendor")));
         assert!(v.implicitly_granted(Path::new("/sys/devices")));
         assert!(!v.implicitly_granted(Path::new("/sys/devices/system/cpu")));
         assert!(!view(None).implicitly_granted(Path::new("/sys")));
+    }
+
+    #[test]
+    fn test_device_minor() {
+        assert_eq!(
+            device_minor("Model: \t X\nDevice Minor: \t 3\nBus Location: \t 0000:01:00.0\n"),
+            Some(3)
+        );
+        assert_eq!(device_minor("Model: X\n"), None);
+    }
+
+    #[test]
+    fn gpu_roots_without_a_driver_is_empty() {
+        if !Path::new(NVIDIA_GPUS).exists() {
+            assert!(gpu_roots(&[0]).is_empty());
+            assert!(gpu_roots(&[]).is_empty());
+        }
     }
 
     #[test]
