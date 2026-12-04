@@ -111,6 +111,8 @@ async fn cpu_cap_hides_and_clamps() {
         "got: {out}"
     );
     if Path::new("/sys/devices/system/cpu/cpu2").exists() {
+        let (ok, _) = sh(&policy, "test -e /sys/devices/system/cpu/cpu2").await;
+        assert!(!ok);
         let (ok, _) = sh(&policy, "ls /sys/devices/system/cpu/cpu2/").await;
         assert!(!ok);
     }
@@ -170,4 +172,53 @@ async fn every_listed_entry_resolves() {
     let (ok, out) = sh(&policy, script).await;
     assert!(ok);
     assert_eq!(out, "");
+}
+
+#[tokio::test]
+async fn hidden_entries_do_not_exist() {
+    let policy = base().build().unwrap();
+    for path in ["/sys/firmware", "/sys/block", "/sys/class/thermal"] {
+        let (ok, _) = sh(&policy, &format!("test -e {path} || test -L {path}")).await;
+        assert!(!ok, "{path}");
+    }
+    if let Some(nic) = host_nic() {
+        let name = nic.file_name().unwrap().to_str().unwrap().to_owned();
+        let script = format!(
+            "readlink /sys/class/net/{name} || test -e {}",
+            nic.display()
+        );
+        let (ok, _) = sh(&policy, &script).await;
+        assert!(!ok, "{name}");
+    }
+    let (ok, out) = sh(
+        &policy,
+        "readlink /sys/class/net/lo && test -d /sys/devices/system/cpu && test -d /sys",
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(out, "../../devices/virtual/net/lo");
+}
+
+#[tokio::test]
+async fn dirfd_walk_cannot_leave_the_view() {
+    let script = concat!(
+        "import os, sys\n",
+        "d = os.open('/sys/devices/system/cpu', os.O_RDONLY | os.O_DIRECTORY)\n",
+        "os.stat('online', dir_fd=d)\n",
+        "for p in ['../../virtual/block', '../../../firmware', '../../../block']:\n",
+        "    for call in (lambda: os.stat(p, dir_fd=d),\n",
+        "                 lambda: os.close(os.open(p, os.O_RDONLY, dir_fd=d))):\n",
+        "        try:\n",
+        "            call()\n",
+        "        except OSError:\n",
+        "            continue\n",
+        "        sys.exit(1)\n",
+    );
+    let policy = base().build().unwrap();
+    let result = policy
+        .clone()
+        .run(&["python3", "-c", script])
+        .await
+        .unwrap();
+    assert!(result.success());
 }
