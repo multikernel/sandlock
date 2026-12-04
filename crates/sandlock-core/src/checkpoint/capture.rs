@@ -334,7 +334,7 @@ fn capture_fd_table(pid: i32) -> io::Result<Vec<FdInfo>> {
             .unwrap_or_default();
 
         // Parse fdinfo for flags and offset
-        let (flags, offset) = parse_fdinfo(pid, fd).unwrap_or((0, 0));
+        let (flags, offset) = crate::sys::fs::parse_fdinfo(pid, fd).unwrap_or((0, 0));
 
         fds.push(FdInfo {
             fd,
@@ -346,21 +346,6 @@ fn capture_fd_table(pid: i32) -> io::Result<Vec<FdInfo>> {
 
     fds.sort_by_key(|f| f.fd);
     Ok(fds)
-}
-
-fn parse_fdinfo(pid: i32, fd: i32) -> io::Result<(i32, u64)> {
-    let content = std::fs::read_to_string(format!("/proc/{}/fdinfo/{}", pid, fd))?;
-    let mut flags = 0i32;
-    let mut pos = 0u64;
-    for line in content.lines() {
-        if let Some(val) = line.strip_prefix("flags:\t") {
-            flags = i32::from_str_radix(val.trim(), 8).unwrap_or(0);
-        }
-        if let Some(val) = line.strip_prefix("pos:\t") {
-            pos = val.trim().parse().unwrap_or(0);
-        }
-    }
-    Ok((flags, pos))
 }
 
 // ---------------------------------------------------------------------------

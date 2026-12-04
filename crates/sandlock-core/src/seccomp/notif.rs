@@ -2191,6 +2191,7 @@ fn syscall_name(nr: i64) -> &'static str {
         n if n == libc::SYS_symlinkat => "symlinkat",
         n if n == libc::SYS_truncate => "truncate",
         // Legacy single-path variants (x86_64 only).
+        n if Some(n) == arch::sys_open() => "openat",
         n if Some(n) == arch::sys_mkdir() => "mkdirat",
         n if Some(n) == arch::sys_mknod() => "mknodat",
         n if Some(n) == arch::sys_rmdir() => "unlinkat",
