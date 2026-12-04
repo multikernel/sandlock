@@ -1,7 +1,10 @@
 //! The sandbox's view of sysfs. Everything that decides what `/sys` shows
 //! lives here, so the open, listing and metadata paths cannot disagree.
 
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+
+use crate::seccomp::notif::NotifAction;
 
 pub(crate) const SYS: &str = "/sys";
 
@@ -14,6 +17,8 @@ const NVIDIA_MODULE: &str = "/sys/module/nvidia";
 
 const HOST_ROOTS: &[&str] = &[CPU_ROOT, NODE_ROOT, THP_ROOT, LO_ROOT];
 
+// glibc's sysconf(_SC_NPROCESSORS_ONLN/CONF) counts these, not the affinity
+// mask, so `make -j$(getconf _NPROCESSORS_ONLN)` sees them.
 const CPU_COUNT_FILES: &[&str] = &["online", "possible", "present"];
 
 const CPU_LIST_FILES: &[&str] = &[
@@ -49,6 +54,12 @@ const NODE_FILES: &[&str] = &[
 /// True for `/sys` and everything beneath it.
 pub(crate) fn is_sysfs_path(path: &Path) -> bool {
     path.starts_with(SYS)
+}
+
+/// True for a grant the supervisor serves instead of Landlock. A rule on
+/// sysfs would let any link or `..` walk reach what the view hides (issue #261).
+pub(crate) fn is_supervised_sys_grant(path: &Path) -> bool {
+    is_sysfs_path(path)
 }
 
 /// A sysfs CPU list (`0` or `0-N`) naming the first `num_cpus` CPUs.
@@ -215,10 +226,58 @@ impl SysView {
         }
     }
 
+    /// `classify`, with a link judged by what it leads to. `real` is walked
+    /// again here, which is sound only because a sandbox cannot change sysfs.
+    pub(crate) fn verdict(&self, real: &Path) -> SysEntry {
+        let is_link = std::fs::symlink_metadata(real).is_ok_and(|meta| meta.is_symlink());
+        if !is_link {
+            return self.classify(real);
+        }
+        match std::fs::canonicalize(real) {
+            Ok(target) => self.classify(&target),
+            Err(_) => SysEntry::Hidden,
+        }
+    }
+
+    fn render(&self, file: SysFile, probe: &OwnedFd) -> std::io::Result<Vec<u8>> {
+        let num_cpus = self.num_cpus.unwrap_or(1);
+        let host = || std::fs::read_to_string(format!("/proc/self/fd/{}", probe.as_raw_fd()));
+        Ok(match file {
+            SysFile::CpuList => generate_cpu_list(num_cpus),
+            SysFile::Empty => b"\n".to_vec(),
+            SysFile::Zero => b"0\n".to_vec(),
+            SysFile::ClampList => clamp_cpu_list(&host()?, num_cpus).into_bytes(),
+            SysFile::ClampMask => clamp_cpu_mask(&host()?, num_cpus).into_bytes(),
+        })
+    }
+
     /// A GPU policy grants its devices without a grant naming them.
     pub(crate) fn implicitly_granted(&self, real: &Path) -> bool {
         self.gpu_roots()
             .any(|root| real.starts_with(root) || root.starts_with(real))
+    }
+}
+
+/// Answer an open that landed on sysfs, where the view has something to
+/// say. `None` leaves the pinned host object to the caller.
+pub(crate) fn serve_open(
+    view: &SysView,
+    probe: &OwnedFd,
+    real: &Path,
+    flags: u64,
+) -> Option<NotifAction> {
+    if !is_sysfs_path(real) {
+        return None;
+    }
+    match view.verdict(real) {
+        SysEntry::Hidden => Some(NotifAction::Errno(libc::ENOENT)),
+        SysEntry::Ancestor | SysEntry::Host => None,
+        // The host file fails a directory open with the right error.
+        SysEntry::Generated(_) if flags as i32 & libc::O_DIRECTORY != 0 => None,
+        SysEntry::Generated(file) => Some(match view.render(file, probe) {
+            Ok(content) => NotifAction::inject_bytes_for_open(&content, flags),
+            Err(e) => NotifAction::Errno(e.raw_os_error().unwrap_or(libc::EIO)),
+        }),
     }
 }
 
