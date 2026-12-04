@@ -270,9 +270,14 @@ impl SysView {
                 }))
     }
 
-    fn render(&self, file: SysFile, probe: &OwnedFd) -> std::io::Result<Vec<u8>> {
+    /// Whether the host path the chroot resolver produced is hidden.
+    pub(crate) fn hides_host_path(&self, host: &Path, follow: bool) -> bool {
+        real_host_path(host, follow).is_some_and(|real| self.verdict(&real) == SysEntry::Hidden)
+    }
+
+    fn render(&self, file: SysFile, source: &Path) -> std::io::Result<Vec<u8>> {
         let num_cpus = self.num_cpus.unwrap_or(1);
-        let host = || std::fs::read_to_string(format!("/proc/self/fd/{}", probe.as_raw_fd()));
+        let host = || std::fs::read_to_string(source);
         Ok(match file {
             SysFile::CpuList => generate_cpu_list(num_cpus),
             SysFile::Empty => b"\n".to_vec(),
@@ -332,12 +337,43 @@ pub(crate) fn serve_open(
     if !is_sysfs_path(real) {
         return None;
     }
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", probe.as_raw_fd()));
+    serve(view, real, &pinned, flags)
+}
+
+/// The real path behind a host path that may still hold links, which is how
+/// the chroot resolver hands a mounted sysfs over. `None` outside sysfs.
+fn real_host_path(host: &Path, follow: bool) -> Option<PathBuf> {
+    if !is_sysfs_path(host) {
+        return None;
+    }
+    let real = if follow {
+        std::fs::canonicalize(host).ok()?
+    } else {
+        std::fs::canonicalize(host.parent()?)
+            .ok()?
+            .join(host.file_name()?)
+    };
+    is_sysfs_path(&real).then_some(real)
+}
+
+/// `serve_open` for the chroot dispatcher, which resolves to a host path
+/// instead of a pinned descriptor.
+pub(crate) fn serve_host_open(view: &SysView, host: &Path, flags: u64) -> Option<NotifAction> {
+    let real = real_host_path(host, flags as i32 & libc::O_NOFOLLOW == 0)?;
+    if crate::procfs::proc_open_is_write(flags) {
+        return Some(NotifAction::Errno(libc::EACCES));
+    }
+    serve(view, &real, &real, flags)
+}
+
+fn serve(view: &SysView, real: &Path, source: &Path, flags: u64) -> Option<NotifAction> {
     match view.verdict(real) {
         SysEntry::Hidden => Some(NotifAction::Errno(libc::ENOENT)),
         SysEntry::Ancestor | SysEntry::Host => None,
         // The host file fails a directory open with the right error.
         SysEntry::Generated(_) if flags as i32 & libc::O_DIRECTORY != 0 => None,
-        SysEntry::Generated(file) => Some(match view.render(file, probe) {
+        SysEntry::Generated(file) => Some(match view.render(file, source) {
             Ok(content) => NotifAction::inject_bytes_for_open(&content, flags),
             Err(e) => NotifAction::Errno(e.raw_os_error().unwrap_or(libc::EIO)),
         }),
