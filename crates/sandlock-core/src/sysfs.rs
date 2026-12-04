@@ -244,6 +244,25 @@ impl SysView {
         name == "." || name == ".." || self.verdict(&dir.join(name)) != SysEntry::Hidden
     }
 
+    /// Whether a metadata call may see `real`. Landlock gates neither stat
+    /// nor readlink, so without this a hidden object still shows it exists.
+    pub(crate) fn stat_allowed(
+        &self,
+        real: &Path,
+        mut grants: impl Iterator<Item = impl AsRef<Path>>,
+    ) -> bool {
+        // The mount point is in the mount table whatever the grants are.
+        if real == Path::new(SYS) {
+            return true;
+        }
+        self.verdict(real) != SysEntry::Hidden
+            && (self.implicitly_granted(real)
+                || grants.any(|grant| {
+                    let grant = grant.as_ref();
+                    real.starts_with(grant) || (is_sysfs_path(grant) && grant.starts_with(real))
+                }))
+    }
+
     fn render(&self, file: SysFile, probe: &OwnedFd) -> std::io::Result<Vec<u8>> {
         let num_cpus = self.num_cpus.unwrap_or(1);
         let host = || std::fs::read_to_string(format!("/proc/self/fd/{}", probe.as_raw_fd()));
