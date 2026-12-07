@@ -31,6 +31,22 @@ fn parent_rel(rel: &str) -> Option<&str> {
     rel.trim_end_matches('/').rfind('/').map(|i| &rel[..i])
 }
 
+/// `path` with `.` and `..` folded away by spelling alone, the way a child's
+/// path argument is normalized before the branch sees it.
+fn lexical_normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Errno for a branch failure, for handlers that answer the child directly
 /// (the `handle_unlink` convention) rather than returning a `BranchError`.
 pub(crate) fn branch_errno(e: BranchError) -> i32 {
@@ -1113,6 +1129,97 @@ impl SeccompCowBranch {
         match self.safe_rel(path) {
             Some(rel) => self.needs_read_intercept(path) || self.deleted.has_deleted_under(&rel),
             None => false,
+        }
+    }
+
+    /// The errno the kernel gives for `path` when one of its ancestors is an
+    /// entry the branch holds that cannot be walked through: a staged file
+    /// (`ENOTDIR`), or a staged symlink that loops (`ELOOP`) or names a
+    /// non-directory (`ENOTDIR`). A syscall left to the kernel resolves the
+    /// pristine workdir, where that ancestor is missing, and answers `ENOENT`
+    /// instead (issue #376). `None` leaves `path` to the usual handling.
+    pub fn ancestor_errno(&self, path: &str) -> Option<i32> {
+        let rel = self.safe_rel(path)?;
+        let mut end = 0;
+        // Top-down: each lstat below runs under real upper directories only,
+        // so it cannot follow a link out of the tree.
+        while let Some(i) = rel[end..].find('/') {
+            let prefix = &rel[..end + i];
+            end += i + 1;
+            if prefix.is_empty() || prefix == "." {
+                continue;
+            }
+            // Nothing staged at this ancestor means nothing staged below it.
+            let kind = fs::symlink_metadata(self.upper.join(prefix))
+                .ok()?
+                .file_type();
+            if kind.is_dir() {
+                continue;
+            }
+            if !kind.is_symlink() {
+                return Some(libc::ENOTDIR);
+            }
+            // A link the workdir holds too was only copied up, and the kernel
+            // follows it there.
+            if !self.deleted.covers(prefix)
+                && crate::sys::fs::statat_in_root(&self.workdir, prefix, false).is_ok()
+            {
+                return None;
+            }
+            return match crate::sys::fs::statat_in_root(&self.upper, prefix, true) {
+                Err(libc::ELOOP) => Some(libc::ELOOP),
+                Ok(st) if st.st_mode & libc::S_IFMT != libc::S_IFDIR => Some(libc::ENOTDIR),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// The entry `truncate(2)` of `path` changes. The kernel follows every
+    /// symlink, so a link is followed through the merged view, and a
+    /// directory, a loop or an unwalkable ancestor gets the kernel's errno
+    /// instead of a fall-through to a workdir that cannot see staged entries
+    /// (issue #376). A target outside the workdir is returned as is, which
+    /// leaves the truncate to the kernel.
+    pub fn truncate_target(&self, path: &str) -> Result<String, i32> {
+        let mut abs = PathBuf::from(path);
+        let mut links = 0;
+        loop {
+            let abs_str = abs.to_string_lossy().into_owned();
+            let rel = match self.safe_rel(&abs_str) {
+                Some(rel) if self.matches(&abs_str) => rel,
+                _ => return Ok(abs_str),
+            };
+            if let Some(errno) = self.ancestor_errno(&abs_str) {
+                return Err(errno);
+            }
+            if self.is_deleted(&rel) {
+                return Err(libc::ENOENT);
+            }
+            let root = if self.upper_has(&rel) {
+                &self.upper
+            } else {
+                &self.workdir
+            };
+            let is_link = match crate::sys::fs::statat_in_root(root, &rel, false) {
+                Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => return Err(libc::EISDIR),
+                Ok(st) => st.st_mode & libc::S_IFMT == libc::S_IFLNK,
+                Err(_) => false,
+            };
+            if !is_link {
+                return Ok(abs_str);
+            }
+            // The kernel's limit on links followed in one lookup.
+            links += 1;
+            if links > 40 {
+                return Err(libc::ELOOP);
+            }
+            let Ok(target) = crate::sys::fs::readlink_in_root(root, &rel) else {
+                return Ok(abs_str);
+            };
+            let target = PathBuf::from(std::ffi::OsString::from_vec(target));
+            let base = abs.parent().map(Path::to_path_buf).unwrap_or_default();
+            abs = lexical_normal(&base.join(target));
         }
     }
 
@@ -3994,6 +4101,138 @@ mod tests {
         assert!(!branch.needs_read_intercept(&lnk));
         branch.handle_symlink("missing-target", &lnk).unwrap();
         assert!(branch.needs_read_intercept(&lnk));
+    }
+
+    /// A path through an ancestor only the branch holds gets the kernel's
+    /// errno for that ancestor: the kernel itself would resolve the pristine
+    /// workdir, where the ancestor is missing, and say ENOENT (issue #376).
+    #[test]
+    fn ancestor_errno_answers_for_staged_ancestors_the_kernel_cannot_see() {
+        let (workdir, storage) = setup_workdir();
+        let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+        fs::write(branch.upper_dir().join("staged.txt"), "data").unwrap();
+        fs::create_dir(branch.upper_dir().join("staged-dir")).unwrap();
+        branch
+            .handle_symlink("staged.txt", &abs(&branch, "to-file"))
+            .unwrap();
+        branch
+            .handle_symlink("staged-dir", &abs(&branch, "to-dir"))
+            .unwrap();
+        branch
+            .handle_symlink("loop2", &abs(&branch, "loop1"))
+            .unwrap();
+        branch
+            .handle_symlink("loop1", &abs(&branch, "loop2"))
+            .unwrap();
+
+        let errno = |rel: &str| branch.ancestor_errno(&abs(&branch, rel));
+        assert_eq!(errno("staged.txt/x"), Some(libc::ENOTDIR));
+        assert_eq!(errno("staged.txt/x/y"), Some(libc::ENOTDIR));
+        assert_eq!(errno("to-file/x"), Some(libc::ENOTDIR));
+        assert_eq!(errno("loop1/x"), Some(libc::ELOOP));
+
+        // The entry itself, a walkable ancestor, and paths with nothing
+        // staged above them stay with the usual handling.
+        assert_eq!(errno("staged.txt"), None);
+        assert_eq!(errno("loop1"), None);
+        assert_eq!(errno("staged-dir/x"), None);
+        assert_eq!(errno("to-dir/x"), None);
+        assert_eq!(errno("existing.txt/x"), None);
+        assert_eq!(errno("subdir/nested.txt"), None);
+        assert_eq!(errno("missing/x"), None);
+    }
+
+    /// A lower symlink the branch copied up is still the workdir's link, which
+    /// the kernel follows itself, and a whiteouted ancestor stays with the
+    /// deletion handling.
+    #[test]
+    fn ancestor_errno_leaves_lower_links_and_whiteouts_alone() {
+        let (workdir, storage) = setup_workdir();
+        std::os::unix::fs::symlink("existing.txt", workdir.path().join("lower-link")).unwrap();
+        let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+        branch.ensure_cow_copy("lower-link").unwrap();
+        assert!(branch.upper_dir().join("lower-link").is_symlink());
+        assert_eq!(branch.ancestor_errno(&abs(&branch, "lower-link/x")), None);
+
+        branch
+            .handle_unlink(&abs(&branch, "subdir/nested.txt"), false)
+            .unwrap();
+        assert_eq!(
+            branch.ancestor_errno(&abs(&branch, "subdir/nested.txt/x")),
+            None
+        );
+
+        // Recreated over its whiteout as a file, the ancestor is the branch's.
+        branch
+            .handle_unlink(&abs(&branch, "lower-link"), false)
+            .unwrap();
+        fs::write(branch.upper_dir().join("lower-link"), "file now").unwrap();
+        assert_eq!(
+            branch.ancestor_errno(&abs(&branch, "lower-link/x")),
+            Some(libc::ENOTDIR)
+        );
+    }
+
+    /// truncate(2) follows symlinks, refuses a directory and fails a loop, so
+    /// its target is resolved through the merged view before anything is
+    /// copied up (issue #376).
+    #[test]
+    fn truncate_target_follows_links_through_the_merged_view() {
+        let (workdir, storage) = setup_workdir();
+        std::os::unix::fs::symlink("existing.txt", workdir.path().join("lower-link")).unwrap();
+        let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+        fs::write(branch.upper_dir().join("staged.txt"), "data").unwrap();
+        fs::create_dir(branch.upper_dir().join("staged-dir")).unwrap();
+        branch
+            .handle_symlink("staged.txt", &abs(&branch, "to-staged"))
+            .unwrap();
+        branch
+            .handle_symlink("existing.txt", &abs(&branch, "to-lower"))
+            .unwrap();
+        branch
+            .handle_symlink("subdir/nested.txt", &abs(&branch, "to-nested"))
+            .unwrap();
+        branch
+            .handle_symlink("to-staged", &abs(&branch, "chain"))
+            .unwrap();
+        branch
+            .handle_symlink("staged-dir", &abs(&branch, "to-dir"))
+            .unwrap();
+        branch
+            .handle_symlink("loop2", &abs(&branch, "loop1"))
+            .unwrap();
+        branch
+            .handle_symlink("loop1", &abs(&branch, "loop2"))
+            .unwrap();
+
+        let target = |rel: &str| branch.truncate_target(&abs(&branch, rel));
+        assert_eq!(target("staged.txt"), Ok(abs(&branch, "staged.txt")));
+        assert_eq!(target("existing.txt"), Ok(abs(&branch, "existing.txt")));
+        assert_eq!(target("to-staged"), Ok(abs(&branch, "staged.txt")));
+        assert_eq!(target("chain"), Ok(abs(&branch, "staged.txt")));
+        assert_eq!(target("to-lower"), Ok(abs(&branch, "existing.txt")));
+        assert_eq!(target("to-nested"), Ok(abs(&branch, "subdir/nested.txt")));
+        assert_eq!(target("lower-link"), Ok(abs(&branch, "existing.txt")));
+        assert_eq!(target("missing"), Ok(abs(&branch, "missing")));
+
+        assert_eq!(target("staged-dir"), Err(libc::EISDIR));
+        assert_eq!(target("subdir"), Err(libc::EISDIR));
+        assert_eq!(target("to-dir"), Err(libc::EISDIR));
+        assert_eq!(target("loop1"), Err(libc::ELOOP));
+        assert_eq!(target("staged.txt/x"), Err(libc::ENOTDIR));
+
+        branch
+            .handle_unlink(&abs(&branch, "existing.txt"), false)
+            .unwrap();
+        let target = |rel: &str| branch.truncate_target(&abs(&branch, rel));
+        assert_eq!(target("existing.txt"), Err(libc::ENOENT));
+        assert_eq!(target("to-lower"), Err(libc::ENOENT));
+
+        // Outside the workdir is the kernel's business.
+        assert_eq!(
+            branch.truncate_target("/etc/hostname"),
+            Ok("/etc/hostname".to_owned())
+        );
     }
 
     /// A write elsewhere leaves a directory's listing to the kernel.

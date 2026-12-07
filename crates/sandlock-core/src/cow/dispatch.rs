@@ -495,6 +495,10 @@ pub(crate) async fn handle_cow_open(
     if !cow.matches(&path) {
         return NotifAction::Continue;
     }
+    // Path resolution fails before the open flags matter.
+    if let Some(errno) = cow.ancestor_errno(&path) {
+        return NotifAction::Errno(errno);
+    }
 
     // Read-only opens don't need interception unless the file was
     // modified or deleted in the COW layer.
@@ -821,6 +825,16 @@ pub(crate) async fn handle_cow_write(
         None => return NotifAction::Continue,
     };
     op.remap_upper_paths(cow);
+    // truncate(2) follows symlinks; resolve the link the branch may hold
+    // before choosing what to copy up.
+    if let CowWriteOp::Truncate { path, .. } = &mut op {
+        if cow.matches(path) {
+            match cow.truncate_target(path) {
+                Ok(target) => *path = target,
+                Err(errno) => return NotifAction::Errno(errno),
+            }
+        }
+    }
     if let CowWriteOp::Rename { old_path, new_path } = &op {
         // Refused before the copy, so a refused rename stages nothing.
         if cow.matches(old_path) {
@@ -970,11 +984,6 @@ pub(crate) async fn handle_cow_access(
         (p, notif.data.args[2] as i32)
     };
 
-    // Only intercept W_OK checks
-    if mode & libc::W_OK == 0 {
-        return NotifAction::Continue;
-    }
-
     let st = cow_state.lock().await;
     let cow = match st.branch.as_ref() {
         Some(c) => c,
@@ -983,6 +992,15 @@ pub(crate) async fn handle_cow_access(
 
     let path = map_cow_upper_path(cow, &path);
     if !cow.matches(&path) {
+        return NotifAction::Continue;
+    }
+    // Any mode: the lookup fails before the mode is checked.
+    if let Some(errno) = cow.ancestor_errno(&path) {
+        return NotifAction::Errno(errno);
+    }
+
+    // Only intercept W_OK checks
+    if mode & libc::W_OK == 0 {
         return NotifAction::Continue;
     }
 
@@ -1138,7 +1156,13 @@ pub(crate) async fn handle_cow_stat(
         let upper_root = cow.upper_dir().to_path_buf();
         let workdir_root = cow.workdir().to_path_buf();
         let path = map_cow_upper_path(cow, &path);
-        if !cow.has_changes() || !cow.matches(&path) || !cow.needs_read_intercept(&path) {
+        if !cow.has_changes() || !cow.matches(&path) {
+            return NotifAction::Continue;
+        }
+        if let Some(errno) = cow.ancestor_errno(&path) {
+            return NotifAction::Errno(errno);
+        }
+        if !cow.needs_read_intercept(&path) {
             return NotifAction::Continue;
         }
         let real = match cow.handle_stat(&path) {
@@ -1242,7 +1266,13 @@ pub(crate) async fn handle_cow_statx(
         let upper_root = cow.upper_dir().to_path_buf();
         let workdir_root = cow.workdir().to_path_buf();
         let path = map_cow_upper_path(cow, &path);
-        if !cow.has_changes() || !cow.matches(&path) || !cow.needs_read_intercept(&path) {
+        if !cow.has_changes() || !cow.matches(&path) {
+            return NotifAction::Continue;
+        }
+        if let Some(errno) = cow.ancestor_errno(&path) {
+            return NotifAction::Errno(errno);
+        }
+        if !cow.needs_read_intercept(&path) {
             return NotifAction::Continue;
         }
         let real = match cow.handle_stat(&path) {
@@ -1327,7 +1357,13 @@ pub(crate) async fn handle_cow_exec(
         let upper_root = cow.upper_dir().to_path_buf();
         let workdir_root = cow.workdir().to_path_buf();
         let path = map_cow_upper_path(cow, &resolved);
-        if !cow.has_changes() || !cow.matches(&path) || !cow.needs_read_intercept(&path) {
+        if !cow.has_changes() || !cow.matches(&path) {
+            return NotifAction::Continue;
+        }
+        if let Some(errno) = cow.ancestor_errno(&path) {
+            return NotifAction::Errno(errno);
+        }
+        if !cow.needs_read_intercept(&path) {
             return NotifAction::Continue;
         }
         let real = match cow.handle_stat(&path) {
@@ -1420,6 +1456,11 @@ pub(crate) async fn handle_cow_readlink(
     };
 
     let path = map_cow_upper_path(cow, &path);
+    if cow.has_changes() && cow.matches(&path) {
+        if let Some(errno) = cow.ancestor_errno(&path) {
+            return NotifAction::Errno(errno);
+        }
+    }
     if !cow.has_changes() || !cow.matches(&path) || !cow.needs_read_intercept(&path) {
         return NotifAction::Continue;
     }

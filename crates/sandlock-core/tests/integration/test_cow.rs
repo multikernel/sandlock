@@ -2453,3 +2453,118 @@ async fn test_seccomp_cow_openat_dirfd_high_bits() {
     let _ = fs::remove_dir_all(&workdir);
     let _ = fs::remove_file(&out_file);
 }
+
+/// Once the branch has staged changes, a path through a staged entry that
+/// cannot be walked must fail the way the kernel fails it, and truncate(2)
+/// must act on what the merged view holds. Left to the kernel, every one of
+/// these resolved the pristine workdir, where the staged entries are missing,
+/// and came back ENOENT (issue #376).
+#[tokio::test]
+async fn test_seccomp_cow_staged_entries_keep_the_kernel_errnos() {
+    let workdir = temp_dir("seccomp-cow-staged-errnos");
+    fs::write(workdir.join("nested.txt"), "nested").unwrap();
+    fs::write(workdir.join("lower.txt"), "original").unwrap();
+    std::os::unix::fs::symlink("lower.txt", workdir.join("lower-link")).unwrap();
+
+    let script = concat!(
+        "import ctypes, os\n",
+        "libc = ctypes.CDLL(None, use_errno=True)\n",
+        "def errno_of(f, *a):\n",
+        "    try:\n",
+        "        f(*a)\n",
+        "        return 'ok'\n",
+        "    except OSError as e:\n",
+        "        return e.errno\n",
+        "def c_errno(rc):\n",
+        "    return 'ok' if rc == 0 else ctypes.get_errno()\n",
+        "def access(p):\n",
+        "    return c_errno(libc.access(p.encode(), os.R_OK))\n",
+        "def statx(p):\n",
+        "    buf = ctypes.create_string_buffer(256)\n",
+        "    return c_errno(libc.statx(-100, p.encode(), 0, 0xfff, buf))\n",
+        "with open('staged.txt', 'w') as f:\n", // first staged write: intercepts activate
+        "    f.write('data')\n",
+        "os.mkdir('staged-dir')\n",
+        "os.symlink('staged.txt', 'staged-link')\n",
+        "os.symlink('nested.txt', 'lower-target-link')\n",
+        "os.symlink('loop2', 'loop1')\n",
+        "os.symlink('loop1', 'loop2')\n",
+        "for p in ('staged.txt/x', 'staged-link/x', 'loop1/x'):\n",
+        "    print(p, 'stat', errno_of(os.stat, p))\n",
+        "    print(p, 'lstat', errno_of(os.lstat, p))\n",
+        "    print(p, 'statx', statx(p))\n",
+        "    print(p, 'access', access(p))\n",
+        "    print(p, 'open', errno_of(open, p))\n",
+        "    print(p, 'readlink', errno_of(os.readlink, p))\n",
+        "    print(p, 'truncate', errno_of(os.truncate, p, 0))\n",
+        "print('truncate staged-dir', errno_of(os.truncate, 'staged-dir', 0))\n",
+        "print('truncate loop1', errno_of(os.truncate, 'loop1', 0))\n",
+        "print('truncate staged-link', errno_of(os.truncate, 'staged-link', 2), open('staged.txt').read())\n",
+        "print('truncate lower-target-link', errno_of(os.truncate, 'lower-target-link', 3), open('nested.txt').read())\n",
+        "print('truncate lower-link', errno_of(os.truncate, 'lower-link', 4), open('lower.txt').read())\n",
+    );
+
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read("/dev")
+        .fs_write(&workdir)
+        .fs_write("/tmp")
+        .workdir(&workdir)
+        .cwd(&workdir)
+        .on_exit(BranchAction::Abort)
+        .build()
+        .unwrap();
+
+    let result = policy.run(&["python3", "-c", script]).await.unwrap();
+    assert!(
+        result.success(),
+        "exit={:?}, stderr={}",
+        result.code(),
+        result.stderr_str().unwrap_or("")
+    );
+    let (enotdir, eloop, eisdir) = (libc::ENOTDIR, libc::ELOOP, libc::EISDIR);
+    let mut expected = Vec::new();
+    for (path, errno) in [
+        ("staged.txt/x", enotdir),
+        ("staged-link/x", enotdir),
+        ("loop1/x", eloop),
+    ] {
+        for op in [
+            "stat", "lstat", "statx", "access", "open", "readlink", "truncate",
+        ] {
+            expected.push(format!("{path} {op} {errno}"));
+        }
+    }
+    expected.push(format!("truncate staged-dir {eisdir}"));
+    expected.push(format!("truncate loop1 {eloop}"));
+    expected.push("truncate staged-link ok da".to_owned());
+    expected.push("truncate lower-target-link ok nes".to_owned());
+    expected.push("truncate lower-link ok orig".to_owned());
+    assert_eq!(
+        result
+            .stdout_str()
+            .unwrap_or("")
+            .lines()
+            .collect::<Vec<_>>(),
+        expected,
+        "errnos and truncate results after staged writes"
+    );
+
+    // Aborted: the truncates through links never reached the workdir.
+    assert_eq!(
+        fs::read_to_string(workdir.join("nested.txt")).unwrap(),
+        "nested"
+    );
+    assert_eq!(
+        fs::read_to_string(workdir.join("lower.txt")).unwrap(),
+        "original"
+    );
+    assert!(!workdir.join("staged.txt").exists());
+
+    let _ = fs::remove_dir_all(&workdir);
+}
