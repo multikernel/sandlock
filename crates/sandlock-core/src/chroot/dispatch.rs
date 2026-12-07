@@ -2368,10 +2368,16 @@ pub(crate) async fn handle_chroot_xattr(
             };
             let size = notif.data.args[3] as usize;
             let flags = notif.data.args[4] as i32;
+            // The kernel refuses an oversized value before copying any of
+            // it, and a value it cannot copy in full is EFAULT. Reading the
+            // child's size unchecked would allocate whatever it asked for.
+            if size > XATTR_MAX {
+                return NotifAction::Errno(libc::E2BIG);
+            }
             let value =
                 match read_child_mem(notif_fd, notif.id, notif.pid, notif.data.args[2], size) {
-                    Ok(v) => v,
-                    Err(_) => return NotifAction::Errno(libc::EFAULT),
+                    Ok(v) if v.len() == size => v,
+                    _ => return NotifAction::Errno(libc::EFAULT),
                 };
             let nr = if follow {
                 libc::SYS_setxattr

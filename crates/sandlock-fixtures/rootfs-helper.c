@@ -297,9 +297,11 @@ static int cmd_getxattr(int argc, char **argv) {
 }
 
 /* ── setxattr (non-standard: set an extended attribute) ──────── */
+/* An optional <size> is passed as is instead of the value's length. */
 static int cmd_setxattr(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "setxattr: usage: setxattr <file> <name> <value>\n"); return 1; }
-    if (setxattr(argv[0], argv[1], argv[2], strlen(argv[2]), 0) < 0) {
+    if (argc < 3) { fprintf(stderr, "setxattr: usage: setxattr <file> <name> <value> [size]\n"); return 1; }
+    size_t size = argc >= 4 ? (size_t)strtoull(argv[3], NULL, 0) : strlen(argv[2]);
+    if (setxattr(argv[0], argv[1], argv[2], size, 0) < 0) {
         printf("ERR %d\n", errno);
         return 1;
     }
