@@ -2072,6 +2072,8 @@ pub(crate) async fn handle_chroot_readlink(
     notif_fd: RawFd,
     ctx: &ChrootCtx<'_>,
 ) -> NotifAction {
+    #[cfg(feature = "cow")]
+    use crate::cow::seccomp::ReadlinkOutcome;
     let dirfd = notif.data.args[0] as i64;
     let path = match read_path(notif, notif.data.args[1], notif_fd) {
         Some(p) => p,
@@ -2188,8 +2190,11 @@ pub(crate) async fn handle_chroot_readlink(
             let host_str = host_path.to_string_lossy();
             if cow.matches(&host_str) {
                 let target = match cow.handle_readlink(&host_str) {
-                    Some(t) => t,
-                    None => return NotifAction::Errno(libc::ENOENT),
+                    ReadlinkOutcome::Target(t) => t,
+                    // An existing non-symlink reports the kernel's EINVAL;
+                    // ENOENT would make realpath(3) treat it as absent.
+                    ReadlinkOutcome::NotSymlink => return NotifAction::Errno(libc::EINVAL),
+                    ReadlinkOutcome::NotFound => return NotifAction::Errno(libc::ENOENT),
                 };
                 drop(cs);
                 return write_target(target.as_bytes());
