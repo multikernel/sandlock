@@ -1017,34 +1017,62 @@ fn open_own_proc_on_behalf(
 // sched_getaffinity virtualization
 // ============================================================
 
+/// Bytes of the host mask the supervisor asks the kernel for. Its own
+/// answer is at most `NR_CPUS / 8`, 1 KiB on the largest configurations.
+const AFFINITY_PROBE_LEN: usize = 8192;
+
 /// Handle sched_getaffinity(pid, cpusetsize, mask) — return a fake mask
 /// with only `num_cpus` bits set, so nproc/sysconf report the virtual count
 /// without actually pinning the process to specific cores.
+///
+/// The size is checked and the answer sized as the kernel does: `cpusetsize`
+/// is an `unsigned int` that must be a multiple of `long` and cover the
+/// host's CPU ids, and only the mask's own length is written and returned,
+/// not the whole buffer. A failed write is `EFAULT`, as it is for the
+/// kernel; handing the call on would answer with the host's mask.
 pub(crate) fn handle_sched_getaffinity(
     notif: &SeccompNotif,
     num_cpus: u32,
     notif_fd: RawFd,
 ) -> NotifAction {
-    let cpusetsize = notif.data.args[1] as usize;
+    let cpusetsize = notif.data.args[1] as u32 as usize;
     let mask_addr = notif.data.args[2];
+    let word = std::mem::size_of::<libc::c_ulong>();
 
-    if mask_addr == 0 || cpusetsize == 0 {
-        return NotifAction::Continue;
+    if cpusetsize % word != 0 {
+        return NotifAction::Errno(libc::EINVAL);
+    }
+    // The kernel checks the size against the host's CPU ids and says how
+    // much of its mask it would copy. It copies no more than it is asked
+    // for, so the capped size keeps it inside `probe`.
+    let mut probe = vec![0u8; cpusetsize.min(AFFINITY_PROBE_LEN)];
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getaffinity,
+            0,
+            probe.len() as libc::c_uint,
+            probe.as_mut_ptr(),
+        )
+    };
+    if ret < 0 {
+        return NotifAction::Errno(
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EINVAL),
+        );
     }
 
-    // Build a cpu_set with the first N bits set.
-    let mut mask = vec![0u8; cpusetsize];
-    for i in 0..num_cpus as usize {
-        let byte_idx = i / 8;
-        let bit_idx = i % 8;
-        if byte_idx < mask.len() {
-            mask[byte_idx] |= 1 << bit_idx;
-        }
+    // Room for every virtual CPU even when the host's mask is shorter.
+    let virtual_len = (num_cpus as usize).div_ceil(8 * word) * word;
+    let len = (ret as usize).max(virtual_len).min(cpusetsize);
+    let mut mask = vec![0u8; len];
+    for i in 0..(num_cpus as usize).min(len * 8) {
+        mask[i / 8] |= 1 << (i % 8);
     }
 
     match write_child_mem(notif_fd, notif.id, notif.pid, mask_addr, &mask) {
-        Ok(()) => NotifAction::ReturnValue(cpusetsize as i64),
-        Err(_) => NotifAction::Continue,
+        Ok(()) => NotifAction::ReturnValue(len as i64),
+        Err(_) => NotifAction::Errno(libc::EFAULT),
     }
 }
 
