@@ -1428,6 +1428,7 @@ impl NotifPolicy {
                     .any(|p| {
                         crate::procfs::is_supervised_proc_grant(&p)
                             || crate::sysfs::is_supervised_sys_grant(&p)
+                            || crate::sysfs::is_above_sysfs(&p)
                     })
                 || crate::procfs::SHADOWED_ETC_FILES
                     .iter()

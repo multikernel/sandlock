@@ -577,7 +577,9 @@ parse_ports([80, "443", "8000-8005"])
    the selected GPUs and `/sys/module/nvidia` are added and need no
    grant of their own. Everything else does not exist: it is absent from
    listings and answers `ENOENT`. The view is read-only even under a
-   write grant. A grant narrower than `/sys` narrows the view and must
+   write grant, and a write grant on `/` covers every entry of `/`
+   except `/sys`: a file created directly in `/` afterwards cannot be
+   opened. A grant narrower than `/sys` narrows the view and must
    name the real location (`/sys/devices/system/cpu`), not a directory
    of links such as `/sys/class/net`. The same view applies to a chroot
    or OCI mount of `/sys`. Without a supervisor (Landlock-only

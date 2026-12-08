@@ -222,3 +222,46 @@ async fn dirfd_walk_cannot_leave_the_view() {
         .unwrap();
     assert!(result.success());
 }
+
+#[tokio::test]
+async fn writable_root_cannot_bypass_sysfs_through_magic_links() {
+    if !Path::new("/sys/kernel/notes").is_file() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/proc/self/root/sys/kernel/notes", tmp.path().join("alias"))
+        .unwrap();
+    let script = r#"
+import errno, os, sys
+os.chdir('/sys')
+paths = [
+    '/proc/self/cwd/kernel/notes',
+    '/proc/self/root/sys/kernel/notes',
+    sys.argv[1],
+]
+for path in paths:
+    try:
+        with open(path, 'rb') as f:
+            f.read(1)
+    except OSError:
+        pass
+    else:
+        raise AssertionError('hidden sysfs opened through ' + path)
+r, w = os.pipe()
+os.write(w, b'ok')
+os.close(w)
+with open('/proc/self/fd/%d' % r, 'rb') as f:
+    assert f.read() == b'ok'
+"#;
+    let mut policy = base().fs_write("/").build().unwrap();
+    let result = policy
+        .run(&[
+            "python3",
+            "-c",
+            script,
+            tmp.path().join("alias").to_str().unwrap(),
+        ])
+        .await
+        .unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+}

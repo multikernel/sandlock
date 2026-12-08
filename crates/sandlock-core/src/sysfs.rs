@@ -68,6 +68,11 @@ pub(crate) fn is_supervised_sys_grant(path: &Path) -> bool {
     is_sysfs_path(path)
 }
 
+/// True for a directory that holds `/sys` without being it.
+pub(crate) fn is_above_sysfs(path: &Path) -> bool {
+    !is_sysfs_path(path) && Path::new(SYS).starts_with(path)
+}
+
 /// A sysfs CPU list (`0` or `0-N`) naming the first `num_cpus` CPUs.
 pub(crate) fn generate_cpu_list(num_cpus: u32) -> Vec<u8> {
     match num_cpus {
@@ -622,6 +627,14 @@ mod tests {
         assert!(is_sysfs_path(Path::new("/sys/class/net")));
         assert!(!is_sysfs_path(Path::new("/sysfoo")));
         assert!(!is_sysfs_path(Path::new("/proc/sys")));
+    }
+
+    #[test]
+    fn test_is_above_sysfs() {
+        assert!(is_above_sysfs(Path::new("/")));
+        assert!(!is_above_sysfs(Path::new("/sys")));
+        assert!(!is_above_sysfs(Path::new("/sys/devices")));
+        assert!(!is_above_sysfs(Path::new("/usr")));
     }
 
     #[test]
