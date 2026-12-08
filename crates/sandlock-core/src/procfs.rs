@@ -1035,6 +1035,7 @@ pub(crate) fn handle_sched_getaffinity(
     num_cpus: u32,
     notif_fd: RawFd,
 ) -> NotifAction {
+    let pid = notif.data.args[0] as libc::pid_t;
     let cpusetsize = notif.data.args[1] as u32 as usize;
     let mask_addr = notif.data.args[2];
     let word = std::mem::size_of::<libc::c_ulong>();
@@ -1044,12 +1045,14 @@ pub(crate) fn handle_sched_getaffinity(
     }
     // The kernel checks the size against the host's CPU ids and says how
     // much of its mask it would copy. It copies no more than it is asked
-    // for, so the capped size keeps it inside `probe`.
+    // for, so the capped size keeps it inside `probe`. Asking about the
+    // caller's target makes a pid that names no task fail as it would
+    // natively; sandboxes share the host's pid numbers.
     let mut probe = vec![0u8; cpusetsize.min(AFFINITY_PROBE_LEN)];
     let ret = unsafe {
         libc::syscall(
             libc::SYS_sched_getaffinity,
-            0,
+            pid,
             probe.len() as libc::c_uint,
             probe.as_mut_ptr(),
         )

@@ -55,7 +55,7 @@ async fn test_num_cpus_virtualization() {
 async fn test_sched_getaffinity_matches_kernel_lengths() {
     let mut policy = proc_grant().num_cpus(2).build().unwrap();
     let script = r#"
-import ctypes, errno, mmap, sys
+import ctypes, errno, mmap, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 libc.mmap.restype = ctypes.c_void_p
@@ -69,8 +69,8 @@ base = libc.mmap(None, 2 * page, mmap.PROT_READ | mmap.PROT_WRITE,
 assert base and base != ctypes.c_void_p(-1).value
 # Nothing is mapped past the first page.
 assert libc.munmap(base + page, page) == 0
-def call(size, addr):
-    n = libc.syscall(ctypes.c_long(nr), ctypes.c_long(0),
+def call(size, addr, pid=0):
+    n = libc.syscall(ctypes.c_long(nr), ctypes.c_long(pid),
                      ctypes.c_ulong(size), ctypes.c_void_p(addr))
     return n if n >= 0 else -ctypes.get_errno()
 def cpus(addr, n):
@@ -88,6 +88,12 @@ assert call(0, base) == -errno.EINVAL
 assert call(n, 0) == -errno.EFAULT
 # The size is an unsigned int; the bits above it are not part of it.
 assert call((1 << 40) | n, base) == n
+# A pid is looked up as the kernel would, past any pid_max.
+assert call(n, base, os.getpid()) == n
+assert call(n, base, 0x7fffffff) == -errno.ESRCH
+assert call(n, base, -1) == -errno.ESRCH
+# A bad size is reported before a missing task.
+assert call(n + 1, base, 0x7fffffff) == -errno.EINVAL
 "#;
     let result = policy
         .run(&[
