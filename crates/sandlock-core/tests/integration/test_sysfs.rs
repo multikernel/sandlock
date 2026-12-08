@@ -119,6 +119,22 @@ async fn cpu_cap_hides_and_clamps() {
 }
 
 #[tokio::test]
+async fn cpu_cap_clamps_cpufreq_policy_members() {
+    let policy_dir = "/sys/devices/system/cpu/cpufreq/policy0";
+    if !Path::new(policy_dir).join("related_cpus").is_file() {
+        return;
+    }
+    let policy = base().num_cpus(2).build().unwrap();
+    for file in ["related_cpus", "affected_cpus"] {
+        let (ok, out) = sh(&policy, &format!("cat {policy_dir}/{file}")).await;
+        assert!(ok, "{file}");
+        for id in out.split_whitespace() {
+            assert!(id.parse::<u32>().unwrap() < 2, "{file}: {out}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn narrow_grant_narrows_the_view() {
     let policy = Sandbox::builder()
         .fs_read("/usr")

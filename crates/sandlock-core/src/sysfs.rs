@@ -47,6 +47,11 @@ const CPU_MASK_FILES: &[&str] = &[
     "shared_cpu_map",
 ];
 
+const CPU_SET_FILES: &[&str] = &["enabled", "isolated", "nohz_full", "housekeeping"];
+
+// cpufreq names the CPUs sharing a policy, separated by spaces.
+const CPU_ID_FILES: &[&str] = &["related_cpus", "affected_cpus"];
+
 // The per-node memory files are left out: they would contradict the
 // virtual /proc/meminfo.
 const NODE_FILES: &[&str] = &[
@@ -108,6 +113,7 @@ pub(crate) enum SysFile {
     Zero,
     ClampList,
     ClampMask,
+    ClampIds,
 }
 
 /// The parts of sysfs one sandbox may see. Default-deny: a path no rule
@@ -214,6 +220,8 @@ impl SysView {
         match parts {
             [name] if CPU_COUNT_FILES.contains(name) => SysEntry::Generated(SysFile::CpuList),
             ["offline"] => SysEntry::Generated(SysFile::Empty),
+            [name] if CPU_SET_FILES.contains(name) => SysEntry::Generated(SysFile::ClampList),
+            [.., name] if CPU_ID_FILES.contains(name) => SysEntry::Generated(SysFile::ClampIds),
             [.., name] if CPU_LIST_FILES.contains(name) => SysEntry::Generated(SysFile::ClampList),
             [.., name] if CPU_MASK_FILES.contains(name) => SysEntry::Generated(SysFile::ClampMask),
             _ => SysEntry::Host,
@@ -289,6 +297,7 @@ impl SysView {
             SysFile::Zero => b"0\n".to_vec(),
             SysFile::ClampList => clamp_cpu_list(&host()?, num_cpus).into_bytes(),
             SysFile::ClampMask => clamp_cpu_mask(&host()?, num_cpus).into_bytes(),
+            SysFile::ClampIds => clamp_cpu_ids(&host()?, num_cpus).into_bytes(),
         })
     }
 
@@ -409,6 +418,15 @@ pub(crate) fn clamp_cpu_list(host: &str, num_cpus: u32) -> String {
     ranges.join(",") + "\n"
 }
 
+/// Drop from space-separated CPU ids the CPUs the sandbox does not have.
+pub(crate) fn clamp_cpu_ids(host: &str, num_cpus: u32) -> String {
+    let ids: Vec<&str> = host
+        .split_whitespace()
+        .filter(|id| id.parse::<u32>().is_ok_and(|id| id < num_cpus))
+        .collect();
+    ids.join(" ") + "\n"
+}
+
 /// Clear from a kernel CPU mask the CPUs the sandbox does not have, keeping
 /// the host's width and grouping.
 pub(crate) fn clamp_cpu_mask(host: &str, num_cpus: u32) -> String {
@@ -515,6 +533,20 @@ mod tests {
             g("/sys/devices/system/cpu/cpu0/cache/index0/shared_cpu_map"),
             SysEntry::Generated(SysFile::ClampMask)
         );
+        for p in [
+            "/sys/devices/system/cpu/cpufreq/policy0/related_cpus",
+            "/sys/devices/system/cpu/cpufreq/policy0/affected_cpus",
+            "/sys/devices/system/cpu/cpu0/cpufreq/related_cpus",
+        ] {
+            assert_eq!(g(p), SysEntry::Generated(SysFile::ClampIds), "{p}");
+        }
+        for p in ["enabled", "isolated", "nohz_full", "housekeeping"] {
+            assert_eq!(
+                g(&format!("/sys/devices/system/cpu/{p}")),
+                SysEntry::Generated(SysFile::ClampList),
+                "{p}"
+            );
+        }
         assert_eq!(
             g("/sys/devices/system/node/node0/cpulist"),
             SysEntry::Generated(SysFile::ClampList)
@@ -608,6 +640,9 @@ mod tests {
         assert_eq!(clamp_cpu_list("0,6\n", 2), "0\n");
         assert_eq!(clamp_cpu_list("4-7\n", 2), "\n");
         assert_eq!(clamp_cpu_list("0-3\n", 64), "0-3\n");
+        assert_eq!(clamp_cpu_ids("0 1 6 7\n", 2), "0 1\n");
+        assert_eq!(clamp_cpu_ids("4 5\n", 2), "\n");
+        assert_eq!(clamp_cpu_ids("0 6\n", 64), "0 6\n");
         assert_eq!(clamp_cpu_mask("fff\n", 2), "003\n");
         assert_eq!(
             clamp_cpu_mask("00000000,00000fff\n", 2),
