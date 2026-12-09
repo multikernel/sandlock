@@ -126,13 +126,25 @@ impl HttpRule {
             return false;
         }
         // Host match
-        if self.host != "*" && !self.host.eq_ignore_ascii_case(host) {
+        if self.host != "*" && !same_host(&self.host, host) {
             return false;
         }
         // Path match: normalize to prevent encoding/traversal bypasses.
         let normalized = normalize_path(path);
         prefix_or_exact_match(&self.path, &normalized)
     }
+}
+
+/// Compare two hostnames the way DNS does: case-insensitively, and with one
+/// trailing dot ignored. `example.com.` is the fully qualified spelling of
+/// `example.com` and resolves to the same addresses, so the request host
+/// passes `verify_host` either way; a rule has to cover both spellings or
+/// `Host: evil.com.` walks past `--http-deny "* evil.com/*"`.
+fn same_host(a: &str, b: &str) -> bool {
+    fn strip(h: &str) -> &str {
+        h.strip_suffix('.').unwrap_or(h)
+    }
+    strip(a).eq_ignore_ascii_case(strip(b))
 }
 
 /// Normalize an HTTP path to prevent ACL bypasses via encoding tricks.
@@ -406,6 +418,20 @@ mod tests {
         assert!(rule.matches("GET", "example.com", "/foo"));
     }
 
+    #[test]
+    fn matches_host_spelled_with_trailing_dot() {
+        // `example.com.` is the fully qualified spelling of `example.com` and
+        // resolves to the same addresses, so a rule covers both spellings.
+        let rule = HttpRule::parse("GET example.com/foo").unwrap();
+        assert!(rule.matches("GET", "example.com.", "/foo"));
+        assert!(rule.matches("GET", "Example.COM.", "/foo"));
+        let rule = HttpRule::parse("GET example.com./foo").unwrap();
+        assert!(rule.matches("GET", "example.com", "/foo"));
+        assert!(rule.matches("GET", "example.com.", "/foo"));
+        assert!(!rule.matches("GET", "example.co", "/foo"));
+        assert!(!rule.matches("GET", "example.com..", "/foo"));
+    }
+
     // --- http_acl_check tests ---
 
     #[test]
@@ -568,6 +594,15 @@ mod tests {
             "example.com",
             "/public/../admin/settings"
         ));
+    }
+
+    #[test]
+    fn acl_deny_prevents_trailing_dot_host_bypass() {
+        // A child can send `Host: evil.com.`: it passes the orig-dest check
+        // because it resolves to the same IP, so the deny rule must catch it.
+        let deny = vec![HttpRule::parse("* evil.com/*").unwrap()];
+        assert!(!http_acl_check(&[], &deny, "GET", "evil.com.", "/"));
+        assert!(http_acl_check(&[], &deny, "GET", "good.com.", "/"));
     }
 
     #[test]
