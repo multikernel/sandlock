@@ -286,3 +286,152 @@ async fn test_port_remap_loopback_under_conflict() {
     drop(listener);
     let _ = std::fs::remove_file(&out);
 }
+
+/// Occupy a UDP port on the host so a sandbox bind of it must be remapped.
+fn occupied_udp_port() -> (std::net::UdpSocket, u16) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
+/// Run a UDP loopback exchange inside one sandbox against a host-occupied
+/// port. `send` is the Python statement that sends b'PING' from socket `c`
+/// to the virtual port `PORT`.
+async fn udp_loopback_under_conflict(name: &str, send: &str) {
+    let (host_socket, port) = occupied_udp_port();
+    let out = temp_file(name);
+
+    let policy = base_policy()
+        .net_allow("127.0.0.1:*")
+        .port_remap(true)
+        .build()
+        .unwrap();
+
+    let script = format!(
+        concat!(
+            "import socket\n",
+            "PORT = {port}\n",
+            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "s.settimeout(5)\n",
+            "s.bind(('127.0.0.1', PORT))\n",
+            "c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "c.settimeout(5)\n",
+            "try:\n",
+            "  bound = s.getsockname()[1]\n",
+            "  {send}\n",
+            "  data, peer = s.recvfrom(64)\n",
+            "  s.sendto(b'PONG', peer)\n",
+            "  reply = c.recv(64)\n",
+            "  result = f'{{bound}}:{{data.decode()}}:{{reply.decode()}}'\n",
+            "except Exception as e:\n",
+            "  result = f'FAIL:{{e!r}}'\n",
+            "open('{out}', 'w').write(result)\n",
+        ),
+        port = port,
+        send = send,
+        out = out.display()
+    );
+
+    let result = policy
+        .clone()
+        .run_interactive(&["python3", "-c", &script])
+        .await
+        .unwrap();
+    assert!(result.success(), "exit={:?}", result.code());
+    let content = std::fs::read_to_string(&out).unwrap_or_default();
+    assert_eq!(content, format!("{}:PING:PONG", port));
+
+    let mut buf = [0u8; 16];
+    assert!(
+        host_socket.recv_from(&mut buf).is_err(),
+        "the datagram reached the host socket that owns the real port"
+    );
+    let _ = std::fs::remove_file(&out);
+}
+
+#[tokio::test]
+async fn test_port_remap_udp_sendto() {
+    udp_loopback_under_conflict("udp-sendto", "c.sendto(b'PING', ('127.0.0.1', PORT))").await;
+}
+
+#[tokio::test]
+async fn test_port_remap_udp_sendmsg() {
+    udp_loopback_under_conflict(
+        "udp-sendmsg",
+        "c.sendmsg([b'PING'], [], 0, ('127.0.0.1', PORT))",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_port_remap_udp_connected() {
+    udp_loopback_under_conflict(
+        "udp-connected",
+        "c.connect(('127.0.0.1', PORT)); c.send(b'PING')",
+    )
+    .await;
+}
+
+/// A TCP and a UDP bind of the same virtual port each keep their own real
+/// port: the host occupies the TCP port only, so the two real ports differ.
+#[tokio::test]
+async fn test_port_remap_tcp_and_udp_share_a_virtual_port() {
+    let (listener, port) = loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            break (listener, port);
+        }
+    };
+    let out = temp_file("tcp-udp-shared");
+
+    let policy = base_policy()
+        .net_allow_bind_port(port)
+        .net_allow(format!("127.0.0.1:{}", port))
+        .port_remap(true)
+        .build()
+        .unwrap();
+
+    let script = format!(
+        concat!(
+            "import socket\n",
+            "PORT = {port}\n",
+            "try:\n",
+            "  t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "  t.bind(('127.0.0.1', PORT))\n",
+            "  t.listen(1)\n",
+            "  u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "  u.settimeout(5)\n",
+            "  u.bind(('127.0.0.1', PORT))\n",
+            "  names = (t.getsockname()[1], u.getsockname()[1])\n",
+            "  c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "  c.sendto(b'UDP', ('127.0.0.1', PORT))\n",
+            "  datagram = u.recv(64)\n",
+            "  k = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "  k.settimeout(5)\n",
+            "  k.connect(('127.0.0.1', PORT))\n",
+            "  conn, _ = t.accept()\n",
+            "  k.sendall(b'TCP')\n",
+            "  stream = conn.recv(64)\n",
+            "  result = f'{{names}}:{{datagram.decode()}}:{{stream.decode()}}'\n",
+            "except Exception as e:\n",
+            "  result = f'FAIL:{{e!r}}'\n",
+            "open('{out}', 'w').write(result)\n",
+        ),
+        port = port,
+        out = out.display()
+    );
+
+    let result = policy
+        .clone()
+        .run_interactive(&["python3", "-c", &script])
+        .await
+        .unwrap();
+    assert!(result.success(), "exit={:?}", result.code());
+    let content = std::fs::read_to_string(&out).unwrap_or_default();
+    assert_eq!(content, format!("({port}, {port}):UDP:TCP"));
+
+    drop(listener);
+    let _ = std::fs::remove_file(&out);
+}

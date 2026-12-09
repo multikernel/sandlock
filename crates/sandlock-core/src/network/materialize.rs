@@ -350,6 +350,7 @@ pub(crate) fn materialize_msg(
         addr,
         _scm_fds: scm_fds,
         _pinned: pinned,
+        real_port: None,
     })
 }
 
@@ -365,6 +366,18 @@ pub(crate) struct MaterializedMsg {
     pub(crate) addr: Vec<u8>,
     pub(crate) _scm_fds: Vec<OwnedFd>,
     pub(crate) _pinned: Option<OwnedFd>,
+    /// Real port behind a remapped loopback destination. Kept apart from
+    /// `addr` so the policy callback is shown the virtual port.
+    pub(crate) real_port: Option<u16>,
+}
+
+impl MaterializedMsg {
+    pub(crate) fn into_remapped(mut self) -> Self {
+        if let Some(port) = self.real_port.take() {
+            set_port_in_sockaddr(&mut self.addr, port);
+        }
+        self
+    }
 }
 
 /// Read a child's iovec array (`iov_bytes` = the raw `struct iovec[]`) and
