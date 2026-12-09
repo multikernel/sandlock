@@ -1372,14 +1372,7 @@ fn query_ports(name: &str) -> String {
 /// Read /proc/<pid>/stat and return a human-readable uptime string.
 fn proc_uptime(pid: i32) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
-    // Field 22 (0-indexed) is starttime in clock ticks since boot.
-    let starttime: u64 = stat
-        .split(')')
-        .nth(1)?
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()?;
+    let starttime = stat_starttime(&stat)?;
     let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
     let uptime_secs = if ticks_per_sec > 0 {
         let boot_secs = proc_uptime_sys()?;
@@ -1404,6 +1397,17 @@ fn proc_uptime(pid: i32) -> Option<String> {
             (uptime_secs % 86400) / 3600
         ))
     }
+}
+
+/// Field 22 of a /proc/<pid>/stat line, starttime in clock ticks since boot.
+/// comm may hold spaces and parens itself, so the last ") " ends it.
+fn stat_starttime(stat: &str) -> Option<u64> {
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 /// Read /proc/uptime (system uptime in seconds).
@@ -1522,6 +1526,20 @@ mod render_tests {
                     "round-trip mismatch for {spec} via `{rendered}`"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ps_tests {
+    use super::stat_starttime;
+
+    #[test]
+    fn stat_starttime_skips_a_comm_with_parens() {
+        let tail = "S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1234 56\n";
+        for comm in ["sh", "worker (1)", "a) b", "x) 1 2 3 4"] {
+            let stat = format!("42 ({comm}) {tail}");
+            assert_eq!(stat_starttime(&stat), Some(987654), "comm {comm:?}");
         }
     }
 }
