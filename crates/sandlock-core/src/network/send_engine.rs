@@ -58,7 +58,7 @@ pub(crate) fn prepare_send(
     child_blocking: bool,
 ) -> NotifAction {
     NotifAction::prepare(&m.addr.clone(), dup_fd.as_raw_fd(), move || {
-        execute_send(dup_fd, m, flags, child_blocking)
+        execute_send(dup_fd, m.into_remapped(), flags, child_blocking)
     })
 }
 
@@ -124,7 +124,7 @@ pub(crate) fn prepare_batch(
         for (socket, message, msglen_addr) in entries {
             match batch_send_step(
                 &socket,
-                message,
+                message.into_remapped(),
                 flags,
                 notif_fd,
                 notif_id,
@@ -381,6 +381,7 @@ mod tests {
             control: None,
             _scm_fds: Vec::new(),
             _pinned: None,
+            real_port: None,
         };
         let action = prepare_send(sender.into(), message, 0, true);
         let mut probe = [0; 1];
@@ -415,6 +416,7 @@ mod tests {
             control: None,
             _scm_fds: Vec::new(),
             _pinned: None,
+            real_port: None,
         };
         drop(prepare_send(fd, message, 0, false));
         let mut buf = [0; 6];

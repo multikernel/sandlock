@@ -213,6 +213,7 @@ pub(super) fn sendto_named_unix_on_behalf(
         addr,
         _scm_fds: Vec::new(),
         _pinned: Some(pinned),
+        real_port: None,
     };
     let blocking = wants_blocking(dup_fd.as_raw_fd(), flags);
     prepare_send(dup_fd, m, flags, blocking)
@@ -271,6 +272,7 @@ pub(super) fn sendto_pinned_unix_on_behalf(
         addr: sockaddr_un_bytes(&sun, len),
         _scm_fds: Vec::new(),
         _pinned: Some(pinned),
+        real_port: None,
     };
     let blocking = wants_blocking(dup_fd.as_raw_fd(), flags);
     prepare_send(dup_fd, m, flags, blocking)
