@@ -1085,7 +1085,8 @@ async fn test_chroot_write_file() {
 }
 
 /// setxattr under chroot checks the value size before copying it, like the
-/// kernel: an oversized value is E2BIG, a normal one is still set.
+/// kernel: an oversized value is E2BIG, one that can only be partly read is
+/// EFAULT, and a normal one is still set.
 #[tokio::test]
 async fn test_chroot_setxattr_checks_value_size() {
     let rootfs = build_test_rootfs("setxattr-size");
@@ -1117,6 +1118,22 @@ async fn test_chroot_setxattr_checks_value_size() {
     assert_eq!(set, "OK");
     let get = run(&["rootfs-helper", "getxattr", "/tmp/f", "user.k"]).await;
     assert_eq!(get, "OK v");
+
+    // A value that ends where a PROT_NONE page begins, with a size that
+    // runs past it, can only be partly read. It must fail with EFAULT,
+    // not be set padded with zeroes.
+    let tail = run(&[
+        "rootfs-helper",
+        "setxattr-tail",
+        "/tmp/f",
+        "user.tail",
+        "abc",
+        "16",
+    ])
+    .await;
+    assert_eq!(tail, format!("ERR {}", libc::EFAULT));
+    let get = run(&["rootfs-helper", "getxattr", "/tmp/f", "user.tail"]).await;
+    assert_eq!(get, format!("ERR {}", libc::ENODATA));
 
     cleanup_rootfs(&rootfs);
 }
