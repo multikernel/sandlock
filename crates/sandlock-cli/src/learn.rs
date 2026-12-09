@@ -987,19 +987,11 @@ pub async fn run(args: LearnArgs) -> Result<()> {
     Ok(())
 }
 
-/// Parse a bytesize string like "128M", "1G", "512K" into bytes.
+/// Parse a bytesize string like "128M", "1G", "512K" into bytes, with the
+/// parser the profile loader uses, so a limit it accepts (`2g`, say) is never
+/// read here as zero and replaced by a smaller observed one.
 fn parse_bytesize_bytes(s: &str) -> Option<u64> {
-    let s = s.trim();
-    let (num, mult) = if let Some(n) = s.strip_suffix('G') {
-        (n, 1024 * 1024 * 1024u64)
-    } else if let Some(n) = s.strip_suffix('M') {
-        (n, 1024 * 1024u64)
-    } else if let Some(n) = s.strip_suffix('K') {
-        (n, 1024u64)
-    } else {
-        (s, 1u64)
-    };
-    num.trim().parse::<u64>().ok().map(|n| n * mult)
+    sandlock_core::sandbox::ByteSize::parse(s).ok().map(|b| b.0)
 }
 
 /// Return the larger of two optional bytesize strings.
@@ -1047,6 +1039,32 @@ mod tests {
         assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
         let name = unsafe { std::ffi::CStr::from_ptr(libc::ttyname(slave)) };
         (master, slave, PathBuf::from(name.to_str().unwrap()))
+    }
+
+    #[test]
+    fn max_bytesize_reads_sizes_as_the_profile_loader_does() {
+        // The loader takes a lowercase suffix, so an existing `2g` limit is
+        // 2 GiB and must survive a merge with a smaller observed limit.
+        assert_eq!(
+            max_bytesize(Some("2g"), Some("128M")).as_deref(),
+            Some("2g")
+        );
+        assert_eq!(
+            max_bytesize(Some("128M"), Some("2g")).as_deref(),
+            Some("2g")
+        );
+        assert_eq!(
+            max_bytesize(Some("2048k"), Some("1M")).as_deref(),
+            Some("2048k")
+        );
+        assert_eq!(
+            max_bytesize(Some("1G"), Some("1024M")).as_deref(),
+            Some("1G")
+        );
+        assert_eq!(
+            max_bytesize(Some("1048576"), Some("2M")).as_deref(),
+            Some("2M")
+        );
     }
 
     #[test]
