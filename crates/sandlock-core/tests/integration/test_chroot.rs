@@ -1119,7 +1119,7 @@ async fn test_chroot_setxattr_checks_value_size() {
     let get = run(&["rootfs-helper", "getxattr", "/tmp/f", "user.k"]).await;
     assert_eq!(get, "OK v");
 
-    // A value that ends where a PROT_NONE page begins, with a size that
+    // A value that ends where an unmapped page begins, with a size that
     // runs past it, can only be partly read. It must fail with EFAULT,
     // not be set padded with zeroes.
     let tail = run(&[

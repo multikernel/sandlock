@@ -311,10 +311,11 @@ static int cmd_setxattr(int argc, char **argv) {
 
 /* ── setxattr-tail (non-standard: value that runs into a hole) ── */
 /*
- * Places <value> at the very end of a page whose next page is PROT_NONE and
+ * Places <value> at the very end of a page whose next page is unmapped and
  * calls setxattr with <size>. A size larger than the value's length makes
- * the value cross into the inaccessible page, so only part of it can be
- * copied: the kernel fails such a call with EFAULT.
+ * the value cross into the hole, so only part of it can be copied: the
+ * kernel fails such a call with EFAULT. The page is unmapped rather than
+ * PROT_NONE because /proc/<pid>/mem reads through PROT_NONE.
  */
 static int cmd_setxattr_tail(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "setxattr-tail: usage: setxattr-tail <file> <name> <value> <size>\n"); return 1; }
@@ -325,7 +326,7 @@ static int cmd_setxattr_tail(int argc, char **argv) {
     char *map = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (map == MAP_FAILED) { perror("setxattr-tail: mmap"); return 1; }
-    if (mprotect(map + pg, pg, PROT_NONE) != 0) { perror("setxattr-tail: mprotect"); return 1; }
+    if (munmap(map + pg, pg) != 0) { perror("setxattr-tail: munmap"); return 1; }
     char *value = map + pg - n;
     memcpy(value, argv[2], n);
     if (setxattr(argv[0], argv[1], value, size, 0) < 0) {
