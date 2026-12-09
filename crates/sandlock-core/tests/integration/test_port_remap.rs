@@ -297,8 +297,11 @@ fn occupied_udp_port() -> (std::net::UdpSocket, u16) {
 
 /// Run a UDP loopback exchange inside one sandbox against a host-occupied
 /// port. `send` is the Python statement that sends b'PING' from socket `c`
-/// to the virtual port `PORT`.
-async fn udp_loopback_under_conflict(name: &str, send: &str) {
+/// to the virtual port `PORT`; `recv` is the one that receives the reply on
+/// `c` as `reply` and its source address as `src`. Resolvers drop a reply
+/// whose source is not the address they queried, so the source has to show
+/// the virtual port.
+async fn udp_loopback_under_conflict(name: &str, send: &str, recv: &str) {
     let (host_socket, port) = occupied_udp_port();
     let out = temp_file(name);
 
@@ -322,14 +325,15 @@ async fn udp_loopback_under_conflict(name: &str, send: &str) {
             "  {send}\n",
             "  data, peer = s.recvfrom(64)\n",
             "  s.sendto(b'PONG', peer)\n",
-            "  reply = c.recv(64)\n",
-            "  result = f'{{bound}}:{{data.decode()}}:{{reply.decode()}}'\n",
+            "  {recv}\n",
+            "  result = f'{{bound}}:{{data.decode()}}:{{reply.decode()}}:{{src[1]}}'\n",
             "except Exception as e:\n",
             "  result = f'FAIL:{{e!r}}'\n",
             "open('{out}', 'w').write(result)\n",
         ),
         port = port,
         send = send,
+        recv = recv,
         out = out.display()
     );
 
@@ -340,7 +344,7 @@ async fn udp_loopback_under_conflict(name: &str, send: &str) {
         .unwrap();
     assert!(result.success(), "exit={:?}", result.code());
     let content = std::fs::read_to_string(&out).unwrap_or_default();
-    assert_eq!(content, format!("{}:PING:PONG", port));
+    assert_eq!(content, format!("{port}:PING:PONG:{port}"));
 
     let mut buf = [0u8; 16];
     assert!(
@@ -352,7 +356,12 @@ async fn udp_loopback_under_conflict(name: &str, send: &str) {
 
 #[tokio::test]
 async fn test_port_remap_udp_sendto() {
-    udp_loopback_under_conflict("udp-sendto", "c.sendto(b'PING', ('127.0.0.1', PORT))").await;
+    udp_loopback_under_conflict(
+        "udp-sendto",
+        "c.sendto(b'PING', ('127.0.0.1', PORT))",
+        "reply, src = c.recvfrom(64)",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -360,6 +369,7 @@ async fn test_port_remap_udp_sendmsg() {
     udp_loopback_under_conflict(
         "udp-sendmsg",
         "c.sendmsg([b'PING'], [], 0, ('127.0.0.1', PORT))",
+        "reply, _, _, src = c.recvmsg(64)",
     )
     .await;
 }
@@ -369,8 +379,54 @@ async fn test_port_remap_udp_connected() {
     udp_loopback_under_conflict(
         "udp-connected",
         "c.connect(('127.0.0.1', PORT)); c.send(b'PING')",
+        "reply, src = c.recvfrom(64)",
     )
     .await;
+}
+
+/// A blocking socket gets the virtual source port for a datagram that is
+/// already queued when it asks.
+#[tokio::test]
+async fn test_port_remap_udp_blocking_socket() {
+    let (_host_socket, port) = occupied_udp_port();
+    let out = temp_file("udp-blocking");
+
+    let policy = base_policy()
+        .net_allow("127.0.0.1:*")
+        .port_remap(true)
+        .build()
+        .unwrap();
+
+    let script = format!(
+        concat!(
+            "import select, socket\n",
+            "PORT = {port}\n",
+            "try:\n",
+            "  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "  s.bind(('127.0.0.1', PORT))\n",
+            "  c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "  c.bind(('127.0.0.1', 0))\n",
+            "  s.sendto(b'PONG', c.getsockname())\n",
+            "  select.select([c], [], [], 5)\n",
+            "  data, src = c.recvfrom(64)\n",
+            "  result = f'{{data.decode()}}:{{src[1]}}'\n",
+            "except Exception as e:\n",
+            "  result = f'FAIL:{{e!r}}'\n",
+            "open('{out}', 'w').write(result)\n",
+        ),
+        port = port,
+        out = out.display()
+    );
+
+    let result = policy
+        .clone()
+        .run_interactive(&["python3", "-c", &script])
+        .await
+        .unwrap();
+    assert!(result.success(), "exit={:?}", result.code());
+    let content = std::fs::read_to_string(&out).unwrap_or_default();
+    assert_eq!(content, format!("PONG:{port}"));
+    let _ = std::fs::remove_file(&out);
 }
 
 /// A TCP and a UDP bind of the same virtual port each keep their own real

@@ -16,6 +16,7 @@
 //
 //   connect      IP connect (verdict + HTTP-ACL redirect / port-remap plan).
 //   send         IP sendto/sendmsg/sendmmsg.
+//   recv         datagram recvfrom/recvmsg, to show virtual source ports.
 //   unix         the named AF_UNIX gate shared by connect and send.
 //   rules        --net-allow/--net-deny parsing, DNS resolution, /etc/hosts.
 //
@@ -30,6 +31,7 @@ use crate::sys::structs::SeccompNotif;
 
 mod connect;
 pub(crate) mod materialize;
+mod recv;
 mod rule_set;
 mod rules;
 mod send;
@@ -47,6 +49,8 @@ pub use rules::{
 };
 
 pub use rule_set::NetRuleSet;
+
+pub(crate) use recv::handle_recv;
 
 use connect::connect_on_behalf;
 use send::{sendmmsg_on_behalf, sendmsg_on_behalf, sendto_on_behalf};
