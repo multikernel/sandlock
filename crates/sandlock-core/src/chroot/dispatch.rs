@@ -2355,6 +2355,9 @@ pub(crate) async fn handle_chroot_xattr(
     if !allowed {
         return NotifAction::Errno(libc::EACCES);
     }
+    if ctx.sysfs.hides_host_path(&host_path, follow) {
+        return NotifAction::Errno(libc::ENOENT);
+    }
 
     let real_path = match cow_resolve(cow_state, &host_path).await {
         Ok(p) => p,

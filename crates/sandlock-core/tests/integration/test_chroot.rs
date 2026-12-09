@@ -2822,6 +2822,16 @@ async fn test_chroot_sys_mount_shows_the_view() {
                     assert!(!r.success(), "{cmd} {hidden} must fail");
                 }
             }
+            // A hidden path that exists must answer like one that does not.
+            for cmd in ["listxattr", "getxattr"] {
+                let r = policy
+                    .clone()
+                    .run(&["rootfs-helper", cmd, "/sys/kernel/notes", "user.x"])
+                    .await
+                    .unwrap();
+                let stdout = r.stdout_str().unwrap_or("").to_string();
+                assert_eq!(stdout.trim(), "ERR 2", "{cmd}");
+            }
             let r = policy
                 .clone()
                 .run(&["rootfs-helper", "cat", "/sys/class/net/lo/mtu"])
