@@ -930,29 +930,32 @@ fn test_collapse_guarded_not_collapsed_by_threshold() {
     );
 }
 
-/// --collapse-prefix on a guarded path requires --force-sensitive-collapse.
+/// --collapse-prefix on a guarded path requires --force-sensitive-collapse,
+/// however the path is spelled.
 #[test]
 fn test_collapse_prefix_guarded_requires_force() {
-    let output = sandlock_bin()
-        .args([
-            "learn",
-            "--collapse-prefix",
-            "/etc",
-            "--",
-            "cat",
-            "/etc/hostname",
-        ])
-        .output()
-        .expect("failed to run sandlock learn");
-    assert!(
-        !output.status.success(),
-        "expected failure without --force-sensitive-collapse"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("--force-sensitive-collapse"),
-        "expected hint about --force-sensitive-collapse in stderr, got: {stderr}"
-    );
+    for prefix in ["/etc", "/etc/", "//etc"] {
+        let output = sandlock_bin()
+            .args([
+                "learn",
+                "--collapse-prefix",
+                prefix,
+                "--",
+                "cat",
+                "/etc/hostname",
+            ])
+            .output()
+            .expect("failed to run sandlock learn");
+        assert!(
+            !output.status.success(),
+            "{prefix}: expected failure without --force-sensitive-collapse"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--force-sensitive-collapse"),
+            "{prefix}: expected hint about --force-sensitive-collapse in stderr, got: {stderr}"
+        );
+    }
 }
 
 /// --collapse-prefix on a guarded path with --force-sensitive-collapse collapses and emits a warning.

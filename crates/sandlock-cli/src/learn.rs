@@ -15,19 +15,19 @@ use sandlock_core::Sandbox;
 
 /// Protected: no legitimate sandboxed workload needs a recursive grant here.
 /// Write grants on these are skipped + error. Read collapse never fires here.
-const PROTECTED_PATHS: &[&[u8]] = &[b"/"];
-const PROTECTED_CRED_SUFFIXES: &[&[u8]] = &[b"/.ssh", b"/.aws", b"/.kube", b"/.gnupg"];
+const PROTECTED_PATHS: &[&str] = &["/"];
+const PROTECTED_CRED_SUFFIXES: &[&str] = &[".ssh", ".aws", ".kube", ".gnupg"];
 
 /// Guarded: write grants are sometimes necessary but warrant operator awareness.
 /// Write grants emit + warning + diff. Read collapse never fires here.
-const GUARDED_PATHS: &[&[u8]] = &[
-    b"/etc",
-    b"/proc",
-    b"/sys",
-    b"/dev",
-    b"/boot",
-    b"/run/secrets",
-    b"/root",
+const GUARDED_PATHS: &[&str] = &[
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/run/secrets",
+    "/root",
 ];
 
 #[derive(PartialEq)]
@@ -37,19 +37,20 @@ enum PathTier {
     Normal,
 }
 
+/// Compares by component, as `Path::starts_with` matches a --collapse-prefix,
+/// so `/etc/`, `//etc` and `/etc/.` are all `/etc` here too.
 fn classify_path(p: &std::path::Path) -> PathTier {
-    let b = p.as_os_str().as_encoded_bytes();
-    if PROTECTED_PATHS.iter().any(|s| b == *s)
-        || PROTECTED_CRED_SUFFIXES.iter().any(|suf| b.ends_with(suf))
+    if PROTECTED_PATHS.iter().any(|s| p == Path::new(s))
+        || PROTECTED_CRED_SUFFIXES.iter().any(|suf| p.ends_with(suf))
     {
         return PathTier::Protected;
     }
-    if GUARDED_PATHS.iter().any(|s| b == *s) {
+    if GUARDED_PATHS.iter().any(|s| p == Path::new(s)) {
         return PathTier::Guarded;
     }
     // $HOME itself is guarded: apps do legitimately write dotfiles there.
     if let Ok(home) = std::env::var("HOME") {
-        if b == home.as_bytes() {
+        if p == Path::new(&home) {
             return PathTier::Guarded;
         }
     }
@@ -1070,5 +1071,20 @@ mod tests {
             out,
             vec![PathBuf::from("/dev/pts"), PathBuf::from("/dev/tty")]
         );
+    }
+
+    #[test]
+    fn classify_path_ignores_how_the_path_is_spelled() {
+        // A --collapse-prefix matches by component, so `/etc/` collapses
+        // everything `/etc` does and must need --force-sensitive-collapse too.
+        for p in ["/etc", "/etc/", "//etc", "/etc/.", "/./etc"] {
+            assert!(classify_path(Path::new(p)) == PathTier::Guarded, "{p}");
+        }
+        for p in ["/", "//", "/.", "/home/u/.ssh", "/home/u/.ssh/"] {
+            assert!(classify_path(Path::new(p)) == PathTier::Protected, "{p}");
+        }
+        for p in ["/etcetera", "/etc/hosts", "/home/u/.sshd"] {
+            assert!(classify_path(Path::new(p)) == PathTier::Normal, "{p}");
+        }
     }
 }
