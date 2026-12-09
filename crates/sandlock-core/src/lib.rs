@@ -62,6 +62,7 @@ pub use error::SandlockError;
 pub use grant::Grant;
 pub use pipeline::{Gather, Pipeline, Stage};
 pub use policy_fn::PolicyFn;
+pub use port_remap::PortMappings;
 pub use protection::{Protection, ProtectionPolicy, ProtectionState, ProtectionStatus};
 pub use result::{renames, Change, ChangeKind, Entry, EntryKind, ExitStatus, RunResult};
 pub use sandbox::{

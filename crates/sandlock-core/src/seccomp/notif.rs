@@ -3995,7 +3995,7 @@ mod tests {
         assert!(matches!(ns.tcp_policy, NetworkPolicy::Unrestricted));
         assert!(matches!(ns.udp_policy, NetworkPolicy::Unrestricted));
         assert!(matches!(ns.icmp_policy, NetworkPolicy::Unrestricted));
-        assert!(ns.port_map.bound_ports.is_empty());
+        assert!(ns.port_map.is_empty());
     }
 
     #[test]

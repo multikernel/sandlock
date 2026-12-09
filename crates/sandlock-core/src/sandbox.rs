@@ -617,7 +617,7 @@ struct Runtime {
     exec_fd: Option<i32>,
     http_acl_handle: Option<crate::transparent_proxy::HttpAclProxyHandle>,
     #[allow(clippy::type_complexity)]
-    on_bind: Option<Box<dyn Fn(&HashMap<u16, u16>) + Send + Sync>>,
+    on_bind: Option<Box<dyn Fn(&crate::PortMappings) + Send + Sync>>,
     handlers: Vec<(i64, Arc<dyn crate::seccomp::dispatch::Handler>)>,
     ready_w: Option<std::os::fd::OwnedFd>,
     /// The child's exec pipe: EOF after `EXEC_REACHED` alone means it exec'd.
@@ -1265,22 +1265,22 @@ impl Sandbox {
     }
 
     /// Set a callback invoked whenever a port bind is recorded.
-    pub fn set_on_bind(&mut self, cb: impl Fn(&HashMap<u16, u16>) + Send + Sync + 'static) {
+    pub fn set_on_bind(&mut self, cb: impl Fn(&crate::PortMappings) + Send + Sync + 'static) {
         // Ensure runtime exists so we have somewhere to store the callback.
         // In practice, set_on_bind is always called before spawn.
         let _ = self.ensure_runtime();
         self.rt_mut().on_bind = Some(Box::new(cb));
     }
 
-    /// Return the current virtual-to-real port mappings.
-    pub async fn port_mappings(&self) -> HashMap<u16, u16> {
+    /// Return the current virtual-to-real port mappings, per protocol.
+    pub async fn port_mappings(&self) -> crate::PortMappings {
         if let Some(ref rt) = self.runtime {
             if let Some(ref net) = rt.supervisor_network {
                 let ns = net.lock().await;
-                return ns.port_map.virtual_to_real.clone();
+                return ns.port_map.mappings();
             }
         }
-        HashMap::new()
+        crate::PortMappings::default()
     }
 
     /// Return observed resource peaks from the supervisor state.

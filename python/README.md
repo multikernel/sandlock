@@ -437,9 +437,9 @@ Main's PID until it exits, `None` otherwise.
 
 `True` if a process is currently running in this sandbox.
 
-#### `sandbox.ports() -> dict[int, int]`
+#### `sandbox.ports() -> dict[str, dict[int, int]]`
 
-Current port mappings `{virtual_port: real_port}` while running.
+Current port mappings `{"tcp": {virtual_port: real_port}, "udp": {...}}` while running.
 Only contains entries where port remapping occurred. Requires `port_remap=True`.
 
 #### `sandbox.pause()` / `sandbox.resume()` / `sandbox.kill()`
