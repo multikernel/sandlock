@@ -33,7 +33,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::arch;
 use crate::cow::result::link_result;
-use crate::cow::seccomp::{branch_errno, CopyUp, CowCopyPlan, CowOpenPlan, SeccompCowBranch};
+use crate::cow::seccomp::{
+    branch_errno, CopyUp, CowCopyPlan, CowOpenPlan, ReadGate, SeccompCowBranch,
+};
 use crate::error::BranchError;
 use crate::procfs::{build_dirent64, DT_DIR, DT_LNK, DT_REG};
 use crate::seccomp::notif::{
@@ -372,6 +374,7 @@ impl OpenStep {
 }
 
 /// An open the branch may redirect.
+#[derive(Clone)]
 pub(crate) struct CowOpen {
     pub(crate) caller: Caller,
     pub(crate) layers: Layers,
@@ -495,18 +498,22 @@ pub(crate) async fn handle_cow_open(
     if !cow.matches(&path) {
         return NotifAction::Continue;
     }
-    // Path resolution fails before the open flags matter.
-    if let Some(errno) = cow.ancestor_errno(&path) {
-        return NotifAction::Errno(errno);
-    }
 
     // Read-only opens don't need interception unless the file was
-    // modified or deleted in the COW layer.
+    // modified or deleted in the COW layer, or the lookup passes an entry
+    // the kernel cannot see.
     const WRITE_FLAGS: u64 =
         (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND) as u64;
-    let is_write = flags & WRITE_FLAGS != 0;
-    if !is_write && !cow.needs_read_intercept(&path) {
-        return NotifAction::Continue;
+    let mut through = false;
+    if flags & WRITE_FLAGS == 0 {
+        match cow.read_gate(&path, flags & libc::O_NOFOLLOW as u64 == 0) {
+            ReadGate::Continue => return NotifAction::Continue,
+            ReadGate::Errno(errno) => return NotifAction::Errno(errno),
+            ReadGate::Serve {
+                path: p,
+                through: t,
+            } => (path, through) = (p, t),
+        }
     }
 
     let open = CowOpen {
@@ -524,7 +531,12 @@ pub(crate) async fn handle_cow_open(
         mode: (mode & 0o7777) as u32,
         may_continue: true,
     };
-    open.run(cow_state, cow).unwrap_or(NotifAction::Continue)
+    // An unmodified lower entry the kernel cannot reach from the child's
+    // path is opened here instead of left to it.
+    let lower = through.then(|| open.clone());
+    open.run(cow_state, cow)
+        .or_else(|| lower.map(|open| open.inject(Path::new(&open.path))))
+        .unwrap_or(NotifAction::Continue)
 }
 
 // ============================================================
@@ -825,13 +837,18 @@ pub(crate) async fn handle_cow_write(
         None => return NotifAction::Continue,
     };
     op.remap_upper_paths(cow);
-    // truncate(2) follows symlinks; resolve the link the branch may hold
-    // before choosing what to copy up.
+    // truncate(2) follows symlinks, so what it changes is found by the
+    // merged view's walk before anything is copied up.
     if let CowWriteOp::Truncate { path, .. } = &mut op {
         if cow.matches(path) {
-            match cow.truncate_target(path) {
-                Ok(target) => *path = target,
-                Err(errno) => return NotifAction::Errno(errno),
+            if let Some(walk) = cow.walk(path, true) {
+                match walk.result {
+                    Ok(Some(libc::S_IFDIR)) => return NotifAction::Errno(libc::EISDIR),
+                    Ok(_) => *path = walk.path,
+                    // Handed on, a path through a lower file would stage that
+                    // file's name as a directory.
+                    Err(errno) => return NotifAction::Errno(errno),
+                }
             }
         }
     }
@@ -984,6 +1001,11 @@ pub(crate) async fn handle_cow_access(
         (p, notif.data.args[2] as i32)
     };
 
+    // Only intercept W_OK checks
+    if mode & libc::W_OK == 0 {
+        return NotifAction::Continue;
+    }
+
     let st = cow_state.lock().await;
     let cow = match st.branch.as_ref() {
         Some(c) => c,
@@ -992,15 +1014,6 @@ pub(crate) async fn handle_cow_access(
 
     let path = map_cow_upper_path(cow, &path);
     if !cow.matches(&path) {
-        return NotifAction::Continue;
-    }
-    // Any mode: the lookup fails before the mode is checked.
-    if let Some(errno) = cow.ancestor_errno(&path) {
-        return NotifAction::Errno(errno);
-    }
-
-    // Only intercept W_OK checks
-    if mode & libc::W_OK == 0 {
         return NotifAction::Continue;
     }
 
@@ -1141,6 +1154,13 @@ pub(crate) async fn handle_cow_stat(
     } else {
         (notif.data.args[0] as i64, notif.data.args[1])
     };
+    // faccessat has no flags argument; the others take AT_SYMLINK_NOFOLLOW.
+    let follow = if legacy {
+        arch::sys_lstat() != Some(nr)
+    } else {
+        let flags = (notif.data.args[3] & 0xFFFF_FFFF) as i32;
+        nr == libc::SYS_faccessat || (flags & libc::AT_SYMLINK_NOFOLLOW) == 0
+    };
     let virtual_cwd = current_virtual_cwd(processes, notif.pid).await;
     let path = match read_path(notif, path_ptr, notif_fd) {
         Some(p) => resolve_at_path_with_virtual(notif, dirfd, &p, virtual_cwd.as_deref()),
@@ -1156,15 +1176,11 @@ pub(crate) async fn handle_cow_stat(
         let upper_root = cow.upper_dir().to_path_buf();
         let workdir_root = cow.workdir().to_path_buf();
         let path = map_cow_upper_path(cow, &path);
-        if !cow.has_changes() || !cow.matches(&path) {
-            return NotifAction::Continue;
-        }
-        if let Some(errno) = cow.ancestor_errno(&path) {
-            return NotifAction::Errno(errno);
-        }
-        if !cow.needs_read_intercept(&path) {
-            return NotifAction::Continue;
-        }
+        let path = match cow.read_gate(&path, follow) {
+            ReadGate::Continue => return NotifAction::Continue,
+            ReadGate::Errno(errno) => return NotifAction::Errno(errno),
+            ReadGate::Serve { path, .. } => path,
+        };
         let real = match cow.handle_stat(&path) {
             Some(p) => p,
             None => return NotifAction::Errno(libc::ENOENT),
@@ -1195,12 +1211,6 @@ pub(crate) async fn handle_cow_stat(
         notif.data.args[1]
     } else {
         notif.data.args[2]
-    };
-    let follow = if legacy {
-        arch::sys_lstat() != Some(nr)
-    } else {
-        let flags = (notif.data.args[3] & 0xFFFF_FFFF) as i32;
-        (flags & libc::AT_SYMLINK_NOFOLLOW) == 0
     };
     let (root, rel) = match pick_root_rel(&upper_root, &workdir_root, &real_path) {
         Ok(v) => v,
@@ -1266,15 +1276,11 @@ pub(crate) async fn handle_cow_statx(
         let upper_root = cow.upper_dir().to_path_buf();
         let workdir_root = cow.workdir().to_path_buf();
         let path = map_cow_upper_path(cow, &path);
-        if !cow.has_changes() || !cow.matches(&path) {
-            return NotifAction::Continue;
-        }
-        if let Some(errno) = cow.ancestor_errno(&path) {
-            return NotifAction::Errno(errno);
-        }
-        if !cow.needs_read_intercept(&path) {
-            return NotifAction::Continue;
-        }
+        let path = match cow.read_gate(&path, flags & libc::AT_SYMLINK_NOFOLLOW == 0) {
+            ReadGate::Continue => return NotifAction::Continue,
+            ReadGate::Errno(errno) => return NotifAction::Errno(errno),
+            ReadGate::Serve { path, .. } => path,
+        };
         let real = match cow.handle_stat(&path) {
             Some(p) => p,
             None => return NotifAction::Errno(libc::ENOENT), // deleted or absent
@@ -1357,18 +1363,15 @@ pub(crate) async fn handle_cow_exec(
         let upper_root = cow.upper_dir().to_path_buf();
         let workdir_root = cow.workdir().to_path_buf();
         let path = map_cow_upper_path(cow, &resolved);
-        if !cow.has_changes() || !cow.matches(&path) {
-            return NotifAction::Continue;
-        }
-        if let Some(errno) = cow.ancestor_errno(&path) {
-            return NotifAction::Errno(errno);
-        }
-        if !cow.needs_read_intercept(&path) {
-            return NotifAction::Continue;
-        }
+        let (path, through) = match cow.read_gate(&path, true) {
+            ReadGate::Continue => return NotifAction::Continue,
+            ReadGate::Errno(errno) => return NotifAction::Errno(errno),
+            ReadGate::Serve { path, through } => (path, through),
+        };
         let real = match cow.handle_stat(&path) {
-            // Only redirect when the binary lives in the upper layer.
-            Some(real) if real.starts_with(cow.upper_dir()) => real,
+            // Only redirect when the binary lives in the upper layer, or
+            // when the kernel cannot reach it from the child's path.
+            Some(real) if through || real.starts_with(cow.upper_dir()) => real,
             // Lower-layer (unmodified) binary — kernel resolves it fine.
             Some(_) => return NotifAction::Continue,
             // Deleted in the COW layer (or absent) — must not exec the lower file.
@@ -1456,14 +1459,11 @@ pub(crate) async fn handle_cow_readlink(
     };
 
     let path = map_cow_upper_path(cow, &path);
-    if cow.has_changes() && cow.matches(&path) {
-        if let Some(errno) = cow.ancestor_errno(&path) {
-            return NotifAction::Errno(errno);
-        }
-    }
-    if !cow.has_changes() || !cow.matches(&path) || !cow.needs_read_intercept(&path) {
-        return NotifAction::Continue;
-    }
+    let path = match cow.read_gate(&path, false) {
+        ReadGate::Continue => return NotifAction::Continue,
+        ReadGate::Errno(errno) => return NotifAction::Errno(errno),
+        ReadGate::Serve { path, .. } => path,
+    };
 
     let target = match cow.handle_readlink(&path) {
         Some(t) => t,

@@ -2454,17 +2454,21 @@ async fn test_seccomp_cow_openat_dirfd_high_bits() {
     let _ = fs::remove_file(&out_file);
 }
 
-/// Once the branch has staged changes, a path through a staged entry that
-/// cannot be walked must fail the way the kernel fails it, and truncate(2)
-/// must act on what the merged view holds. Left to the kernel, every one of
-/// these resolved the pristine workdir, where the staged entries are missing,
-/// and came back ENOENT (issue #376).
+/// Once the branch has staged changes, a lookup through a staged entry must
+/// end the way the merged view says: with the kernel's errno for an entry it
+/// cannot walk, or at the entry a staged link leads to, and truncate(2) must
+/// act on what the merged view holds. Left to the kernel, every one of these
+/// resolved the pristine workdir, where the staged entries are missing, and
+/// came back ENOENT (issue #376).
 #[tokio::test]
 async fn test_seccomp_cow_staged_entries_keep_the_kernel_errnos() {
     let workdir = temp_dir("seccomp-cow-staged-errnos");
     fs::write(workdir.join("nested.txt"), "nested").unwrap();
     fs::write(workdir.join("lower.txt"), "original").unwrap();
     std::os::unix::fs::symlink("lower.txt", workdir.join("lower-link")).unwrap();
+    fs::create_dir(workdir.join("lowerdir")).unwrap();
+    fs::write(workdir.join("lowerdir/file.txt"), "lowerfile").unwrap();
+    std::os::unix::fs::symlink(workdir.join("lowerdir"), workdir.join("abs-lower")).unwrap();
 
     let script = concat!(
         "import ctypes, os\n",
@@ -2485,11 +2489,17 @@ async fn test_seccomp_cow_staged_entries_keep_the_kernel_errnos() {
         "with open('staged.txt', 'w') as f:\n", // first staged write: intercepts activate
         "    f.write('data')\n",
         "os.mkdir('staged-dir')\n",
+        "with open('staged-dir/in.txt', 'w') as f:\n",
+        "    f.write('in')\n",
+        "with open('lowerdir/new.txt', 'w') as f:\n",
+        "    f.write('new')\n",
         "os.symlink('staged.txt', 'staged-link')\n",
         "os.symlink('nested.txt', 'lower-target-link')\n",
+        "os.symlink('staged-dir', 'dir-link')\n",
+        "os.symlink('lowerdir', 'lower-dir-link')\n",
         "os.symlink('loop2', 'loop1')\n",
         "os.symlink('loop1', 'loop2')\n",
-        "for p in ('staged.txt/x', 'staged-link/x', 'loop1/x'):\n",
+        "for p in ('staged.txt/x', 'staged-link/x', 'lower-target-link/x', 'loop1/x'):\n",
         "    print(p, 'stat', errno_of(os.stat, p))\n",
         "    print(p, 'lstat', errno_of(os.lstat, p))\n",
         "    print(p, 'statx', statx(p))\n",
@@ -2497,8 +2507,12 @@ async fn test_seccomp_cow_staged_entries_keep_the_kernel_errnos() {
         "    print(p, 'open', errno_of(open, p))\n",
         "    print(p, 'readlink', errno_of(os.readlink, p))\n",
         "    print(p, 'truncate', errno_of(os.truncate, p, 0))\n",
+        "for p in ('dir-link/in.txt', 'lower-dir-link/file.txt', 'abs-lower/new.txt'):\n",
+        "    print(p, errno_of(os.stat, p), statx(p), access(p), open(p).read())\n",
+        "print('truncate dir-link/in.txt', errno_of(os.truncate, 'dir-link/in.txt', 1), open('staged-dir/in.txt').read())\n",
         "print('truncate staged-dir', errno_of(os.truncate, 'staged-dir', 0))\n",
         "print('truncate loop1', errno_of(os.truncate, 'loop1', 0))\n",
+        "print('truncate lower.txt/x', errno_of(os.truncate, 'lower.txt/x', 0))\n",
         "print('truncate staged-link', errno_of(os.truncate, 'staged-link', 2), open('staged.txt').read())\n",
         "print('truncate lower-target-link', errno_of(os.truncate, 'lower-target-link', 3), open('nested.txt').read())\n",
         "print('truncate lower-link', errno_of(os.truncate, 'lower-link', 4), open('lower.txt').read())\n",
@@ -2532,6 +2546,7 @@ async fn test_seccomp_cow_staged_entries_keep_the_kernel_errnos() {
     for (path, errno) in [
         ("staged.txt/x", enotdir),
         ("staged-link/x", enotdir),
+        ("lower-target-link/x", enotdir),
         ("loop1/x", eloop),
     ] {
         for op in [
@@ -2540,8 +2555,13 @@ async fn test_seccomp_cow_staged_entries_keep_the_kernel_errnos() {
             expected.push(format!("{path} {op} {errno}"));
         }
     }
+    expected.push("dir-link/in.txt ok ok ok in".to_owned());
+    expected.push("lower-dir-link/file.txt ok ok ok lowerfile".to_owned());
+    expected.push("abs-lower/new.txt ok ok ok new".to_owned());
+    expected.push("truncate dir-link/in.txt ok i".to_owned());
     expected.push(format!("truncate staged-dir {eisdir}"));
     expected.push(format!("truncate loop1 {eloop}"));
+    expected.push(format!("truncate lower.txt/x {enotdir}"));
     expected.push("truncate staged-link ok da".to_owned());
     expected.push("truncate lower-target-link ok nes".to_owned());
     expected.push("truncate lower-link ok orig".to_owned());
@@ -2565,6 +2585,7 @@ async fn test_seccomp_cow_staged_entries_keep_the_kernel_errnos() {
         "original"
     );
     assert!(!workdir.join("staged.txt").exists());
+    assert!(!workdir.join("lowerdir/new.txt").exists());
 
     let _ = fs::remove_dir_all(&workdir);
 }
