@@ -1173,7 +1173,10 @@ async fn test_policy_fn_deny_sendmmsg_has_no_side_effect() {
 #[tokio::test]
 async fn test_policy_fn_sendmmsg_huge_vlen_is_bounded() {
     let out = temp_file("sendmmsg-vlen");
+    // Without a net rule the sandbox refuses AF_INET SOCK_DGRAM sockets, so
+    // allow one UDP destination; the send itself faults on the NULL vector.
     let mut policy = base_policy()
+        .net_allow("udp://127.0.0.1:9")
         .policy_fn(PolicyFn::new(|_event, _ctx| Verdict::Allow))
         .build()
         .unwrap();
