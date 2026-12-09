@@ -1350,15 +1350,19 @@ fn query_ports(name: &str) -> String {
     match send_control_request(name, "ports", serde_json::Value::Object(Default::default())) {
         Ok(resp) if resp.ok => {
             if let Some(data) = resp.data {
-                let map: std::collections::HashMap<u16, u16> = match serde_json::from_value(data) {
+                let map: sandlock_core::PortMappings = match serde_json::from_value(data) {
                     Ok(m) => m,
                     Err(_) => return "-".to_string(),
                 };
                 if map.is_empty() {
                     return "-".to_string();
                 }
-                let mut entries: Vec<String> =
-                    map.iter().map(|(v, r)| format!("{}→{}", v, r)).collect();
+                let mut entries: Vec<String> = map
+                    .tcp
+                    .iter()
+                    .map(|(v, r)| format!("{}→{}", v, r))
+                    .collect();
+                entries.extend(map.udp.iter().map(|(v, r)| format!("{}/udp→{}", v, r)));
                 entries.sort();
                 entries.join(", ")
             } else {

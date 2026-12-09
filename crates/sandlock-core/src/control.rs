@@ -500,9 +500,9 @@ async fn handle_kill(stream: &mut ControlStream, controller: &crate::Controller)
 }
 
 async fn handle_ports(stream: &mut ControlStream, ctx: Option<&Arc<SupervisorCtx>>) {
-    let ports: std::collections::HashMap<u16, u16> = match ctx {
-        Some(ctx) => ctx.network.lock().await.port_map.virtual_to_real.clone(),
-        None => Default::default(),
+    let ports = match ctx {
+        Some(ctx) => ctx.network.lock().await.port_map.mappings(),
+        None => crate::PortMappings::default(),
     };
 
     let data = match serde_json::to_value(&ports) {

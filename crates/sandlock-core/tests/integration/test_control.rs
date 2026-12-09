@@ -505,7 +505,7 @@ fn test_control_no_supervisor() {
                 serde_json::Value::Object(Default::default()),
             )
             .expect("ports");
-            assert_eq!(ports.data, Some(serde_json::json!({})));
+            assert_eq!(ports.data, Some(serde_json::json!({"tcp": {}, "udp": {}})));
         }
         Err(e) => {
             let stderr_output = child_stderr(&mut child);
@@ -535,8 +535,8 @@ fn test_control_ports_verb() {
                     assert!(r.ok, "ports verb should succeed: {:?}", r.err);
                     // With no port forwarding configured, the map should be empty.
                     if let Some(data) = r.data {
-                        let map: std::collections::HashMap<u16, u16> =
-                            serde_json::from_value(data).unwrap_or_default();
+                        let map: sandlock_core::PortMappings =
+                            serde_json::from_value(data).expect("per-protocol port mappings");
                         assert!(
                             map.is_empty(),
                             "ports map should be empty when no port forwarding configured"

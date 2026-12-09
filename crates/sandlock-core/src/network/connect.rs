@@ -88,7 +88,7 @@ pub(super) async fn connect_on_behalf(
             .http_acl_addr
             .filter(|_| dest_port.map_or(false, |p| ns.http_acl_ports.contains(&p)));
         let remap_port = if ctx.policy.features.port_remap && ip.is_loopback() {
-            dest_port.and_then(|p| ns.port_map.get_real(p))
+            dest_port.and_then(|p| ns.port_map.get_real(protocol, p))
         } else {
             None
         };
