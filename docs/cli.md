@@ -27,7 +27,8 @@ sandlock run -j -r /usr -r /lib -r /bin -r /dev -- sh -c './server & ./client'
 # Selection is a hard Landlock boundary: only the chosen /dev/nvidiaN nodes
 # are openable, so a sandbox given `--gpu 0` cannot touch other GPUs. The
 # NVIDIA userspace also needs the driver libraries readable and writes thread
-# names under /proc/self/task.
+# names under /proc/self/task. `-r /sys` shows the selected GPUs' PCI devices,
+# not the host's whole sysfs (see "Behavioral notes" in sandbox-reference.md).
 sandlock run --gpu 0 \
   -r /usr -r /lib -r /lib64 -r /etc -r /sys -r /proc -w /proc/self/task \
   -- python3 train.py

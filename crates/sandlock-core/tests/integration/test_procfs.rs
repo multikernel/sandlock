@@ -49,6 +49,68 @@ async fn test_num_cpus_virtualization() {
     }
 }
 
+/// The virtual affinity mask is answered with the kernel's size checks and
+/// only as many bytes as the kernel's own mask, however large the buffer.
+#[tokio::test]
+async fn test_sched_getaffinity_matches_kernel_lengths() {
+    let mut policy = proc_grant().num_cpus(2).build().unwrap();
+    let script = r#"
+import ctypes, errno, mmap, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                      ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+nr = int(sys.argv[1])
+page = mmap.PAGESIZE
+base = libc.mmap(None, 2 * page, mmap.PROT_READ | mmap.PROT_WRITE,
+                 mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+assert base and base != ctypes.c_void_p(-1).value
+# Nothing is mapped past the first page.
+assert libc.munmap(base + page, page) == 0
+def call(size, addr, pid=0):
+    n = libc.syscall(ctypes.c_long(nr), ctypes.c_long(pid),
+                     ctypes.c_ulong(size), ctypes.c_void_p(addr))
+    return n if n >= 0 else -ctypes.get_errno()
+def cpus(addr, n):
+    return sum(bin(b).count('1') for b in ctypes.string_at(addr, n))
+ctypes.memset(base, 0xAA, page)
+n = call(page, base)
+assert 0 < n < page and n % ctypes.sizeof(ctypes.c_ulong) == 0, n
+assert cpus(base, n) == 2, cpus(base, n)
+assert ctypes.string_at(base + n, page - n) == b'\xaa' * (page - n), 'wrote past the mask'
+# A buffer that ends where the mapping does still holds the answer.
+m = call(page, base + page - n)
+assert (m, cpus(base + page - n, m)) == (n, 2), m
+assert call(n + 1, base) == -errno.EINVAL
+assert call(0, base) == -errno.EINVAL
+assert call(n, 0) == -errno.EFAULT
+# The size is an unsigned int; the bits above it are not part of it.
+assert call((1 << 40) | n, base) == n
+# A pid is looked up as the kernel would, past any pid_max.
+assert call(n, base, os.getpid()) == n
+assert call(n, base, 0x7fffffff) == -errno.ESRCH
+assert call(n, base, -1) == -errno.ESRCH
+# A bad size is reported before a missing task.
+assert call(n + 1, base, 0x7fffffff) == -errno.EINVAL
+"#;
+    let result = policy
+        .run(&[
+            "python3",
+            "-c",
+            script,
+            &libc::SYS_sched_getaffinity.to_string(),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        result.success(),
+        "{}",
+        String::from_utf8_lossy(result.stderr.as_deref().unwrap_or_default())
+    );
+}
+
 async fn check_cpu_directory_stream(syscall: i64) {
     let mut policy = proc_grant().fs_read("/sys").num_cpus(2).build().unwrap();
     let script = r#"

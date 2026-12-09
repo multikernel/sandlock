@@ -72,7 +72,7 @@ replaying Linux container primitives:
 | `mounts` (bind) | `fs_mount` with read-only or read-write from options |
 | `mounts` (tmpfs) | host-backed scratch dir, isolated and cleaned on delete |
 | `mounts` (proc) | host `/proc` mounted read-only, virtualized by seccomp |
-| `mounts` (sysfs) | host `/sys` mounted read-only |
+| `mounts` (sysfs) | host `/sys` mounted read-only, filtered to the sandbox's view |
 | `process.cwd` | working directory |
 | `process.env` | environment (started clean, then populated from the spec) |
 | `process.user` | run-as uid/gid, with a user namespace only if needed |

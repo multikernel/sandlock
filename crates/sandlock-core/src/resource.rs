@@ -998,6 +998,7 @@ mod tests {
             notif_wait_killable: true,
             time_offset: 0,
             num_cpus: None,
+            sysfs: Default::default(),
             chroot_root: None,
             chroot_readable: Vec::new(),
             chroot_writable: Vec::new(),

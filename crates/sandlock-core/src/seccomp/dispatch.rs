@@ -1305,6 +1305,7 @@ mod handler_tests {
                 features: Default::default(),
                 time_offset: 0,
                 num_cpus: None,
+                sysfs: Default::default(),
                 notif_wait_killable: true,
                 chroot_root: None,
                 chroot_readable: Vec::new(),

@@ -566,3 +566,24 @@ parse_ports([80, "443", "8000-8005"])
    `fs_denied`) or in `ctx.deny_path()` for runtime additions.
    `event.argv` is exposed and TOCTOU-safe; the supervisor freezes
    peer tasks before exposing it.
+6. **The `/sys` view.** A read grant on `/sys` does not expose the host's
+   sysfs. The supervisor serves a fixed view of it and judges every
+   access by the object it reaches, so a symlink, a `..` walk or a
+   directory descriptor sees the same thing as the plain path. The view
+   holds `/sys/devices/system/cpu` (capped and adjusted to `num_cpus`
+   when set), the CPU layout files of `/sys/devices/system/node`,
+   `/sys/kernel/mm/transparent_hugepage`, and the loopback interface
+   under `/sys/class/net`. With `gpu_devices`, the PCI directories of
+   the selected GPUs and `/sys/module/nvidia` are added and need no
+   grant of their own. Everything else does not exist: it is absent from
+   listings and answers `ENOENT`. An `O_PATH` open of a file the
+   supervisor generates returns `EOPNOTSUPP`, because seccomp cannot
+   inject that descriptor type. The view is read-only even under a
+   write grant, and a write grant on `/` covers every entry of `/`
+   except `/sys`: a file created directly in `/` afterwards cannot be
+   opened. A grant narrower than `/sys` narrows the view and must
+   name the real location (`/sys/devices/system/cpu`), not a directory
+   of links such as `/sys/class/net`. The same view applies to a chroot
+   or OCI mount of `/sys`. Without a supervisor (Landlock-only
+   confinement) nothing can serve the view, and a `/sys` grant is a
+   plain Landlock rule on the host's tree.
