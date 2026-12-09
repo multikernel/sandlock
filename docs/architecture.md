@@ -70,6 +70,7 @@ The async notification supervisor (tokio) handles intercepted syscalls:
 | `clock_nanosleep/timer_settime` | Timer adjustment for frozen time |
 | `getdents64` | PID filtering, COW directory merging |
 | `getsockname` | Port remap translation |
+| `recvfrom/recvmsg` | Port remap translation of a datagram's source |
 
 ## Control discovery
 
