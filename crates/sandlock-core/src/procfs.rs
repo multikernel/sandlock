@@ -57,9 +57,6 @@ const SENSITIVE_PATHS: &[&str] = &[
     "/proc/keys",
     "/proc/key-users",
     "/proc/sysrq-trigger",
-    "/sys/class/net",
-    "/sys/firmware",
-    "/sys/kernel/security",
 ];
 
 /// Returns true for paths that should be denied access.
@@ -136,7 +133,6 @@ pub(crate) const SHADOWED_ETC_FILES: &[&str] = &["/etc/hostname", "/etc/hosts"];
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum VirtualFile {
     CpuInfo,
-    CpuList,
     Stat,
     MemInfo,
     Uptime,
@@ -164,15 +160,6 @@ pub(crate) fn virtual_file(path: &str, policy: &NotifPolicy) -> Option<VirtualFi
         "/proc/cpuinfo" if policy.num_cpus.is_some() => VirtualFile::CpuInfo,
         "/proc/stat" if policy.num_cpus.is_some() || policy.features.time_start => {
             VirtualFile::Stat
-        }
-        // glibc's sysconf(_SC_NPROCESSORS_ONLN/CONF) counts these, not the
-        // affinity mask, so `make -j$(getconf _NPROCESSORS_ONLN)` sees them.
-        "/sys/devices/system/cpu/online"
-        | "/sys/devices/system/cpu/possible"
-        | "/sys/devices/system/cpu/present"
-            if policy.num_cpus.is_some() =>
-        {
-            VirtualFile::CpuList
         }
         "/proc/meminfo" if policy.max_memory_bytes > 0 => VirtualFile::MemInfo,
         "/proc/uptime" => VirtualFile::Uptime,
@@ -216,7 +203,6 @@ pub(crate) async fn render_virtual_file(
     };
     match file {
         VirtualFile::CpuInfo => generate_cpuinfo(policy.num_cpus.unwrap_or(1)),
-        VirtualFile::CpuList => generate_cpu_list(policy.num_cpus.unwrap_or(1)),
         VirtualFile::Stat => {
             let real = std::fs::read_to_string("/proc/stat").unwrap_or_default();
             filter_proc_stat(&real, policy.num_cpus, policy.time_offset)
@@ -261,14 +247,6 @@ pub(crate) async fn render_virtual_file(
         VirtualFile::Arch => uts_line(&policy.uname.machine),
         VirtualFile::DomainName => uts_line(&policy.uname.domainname),
         VirtualFile::ProcVersion => proc_version(&host_utsname(), &policy.uname).into_bytes(),
-    }
-}
-
-/// A sysfs CPU list (`0` or `0-N`) naming the first `num_cpus` CPUs.
-pub(crate) fn generate_cpu_list(num_cpus: u32) -> Vec<u8> {
-    match num_cpus {
-        0 | 1 => b"0\n".to_vec(),
-        n => format!("0-{}\n", n - 1).into_bytes(),
     }
 }
 
@@ -690,7 +668,7 @@ pub(crate) async fn handle_proc_open(
 
     // The /etc shims are handlers of their own, ordered around the chroot
     // handler so that its grant check comes first.
-    if path.starts_with("/proc/") || path.starts_with("/sys/") {
+    if path.starts_with("/proc/") {
         if let Some(file) = virtual_file(path, policy) {
             let content = render_virtual_file(file, processes, resource, policy).await;
             return inject_memfd(&content, open.args.flags);
@@ -1574,19 +1552,15 @@ fn read_filtered_dirents(
 }
 
 // ============================================================
-// handle_getdents — PID and CPU filtering
+// handle_getdents — PID and sysfs filtering
 // ============================================================
 
 enum ListingFilter {
     Pids,
-    Cpus(u32),
+    Sysfs,
 }
 
-fn sysfs_cpu_id(name: &str) -> Option<u32> {
-    name.strip_prefix("cpu")?.parse().ok()
-}
-
-/// Filter PID and CPU directory entries while preserving the kernel's stream.
+/// Filter PID and sysfs directory entries while preserving the kernel's stream.
 pub(crate) async fn handle_getdents(
     notif: &SeccompNotif,
     ctx: &SupervisorCtx,
@@ -1600,9 +1574,9 @@ pub(crate) async fn handle_getdents(
         Ok(t) => t,
         Err(e) => return NotifAction::Errno(e.raw_os_error().unwrap_or(libc::EIO)),
     };
-    let filter = match (target.to_str(), ctx.policy.num_cpus) {
-        (Some("/proc"), _) => ListingFilter::Pids,
-        (Some("/sys/devices/system/cpu"), Some(n)) => ListingFilter::Cpus(n),
+    let filter = match target.to_str() {
+        Some("/proc") => ListingFilter::Pids,
+        _ if crate::sysfs::is_sysfs_path(&target) => ListingFilter::Sysfs,
         _ => return NotifAction::Continue,
     };
 
@@ -1643,7 +1617,7 @@ pub(crate) async fn handle_getdents(
             count,
             |name| match filter {
                 ListingFilter::Pids => name.parse::<i32>().map_or(true, |pid| pids.contains(&pid)),
-                ListingFilter::Cpus(n) => sysfs_cpu_id(name).map_or(true, |id| id < n),
+                ListingFilter::Sysfs => ctx.policy.sysfs.lists(&target, name),
             },
         )
         .and_then(|data| {
@@ -1680,16 +1654,10 @@ mod tests {
         assert!(is_sensitive_proc("/proc/keys"));
         assert!(is_sensitive_proc("/proc/key-users"));
         assert!(is_sensitive_proc("/proc/sysrq-trigger"));
-        assert!(is_sensitive_proc("/sys/firmware"));
-        assert!(is_sensitive_proc("/sys/firmware/efi"));
-        assert!(is_sensitive_proc("/sys/kernel/security"));
-        assert!(is_sensitive_proc("/sys/kernel/security/apparmor"));
 
         assert!(!is_sensitive_proc("/proc/cpuinfo"));
         assert!(!is_sensitive_proc("/proc/meminfo"));
         assert!(!is_sensitive_proc("/proc/1/status"));
-        assert!(is_sensitive_proc("/sys/class/net"));
-        assert!(is_sensitive_proc("/sys/class/net/eth0"));
     }
 
     #[test]
@@ -1943,12 +1911,6 @@ mod tests {
             String::from_utf8(filter_proc_stat(real, None, -1000)).unwrap(),
             "cpu  6 0 9\ncpu0 6 0 9\nbtime 1699999000\nprocesses 5\n"
         );
-    }
-
-    #[test]
-    fn test_generate_cpu_list() {
-        assert_eq!(generate_cpu_list(1), b"0\n");
-        assert_eq!(generate_cpu_list(4), b"0-3\n");
     }
 
     #[test]
@@ -2343,12 +2305,5 @@ mod tests {
                     .is_empty()
             );
         }
-    }
-
-    #[test]
-    fn test_sysfs_cpu_id() {
-        assert_eq!(sysfs_cpu_id("cpu12"), Some(12));
-        assert_eq!(sysfs_cpu_id("cpufreq"), None);
-        assert_eq!(sysfs_cpu_id("online"), None);
     }
 }

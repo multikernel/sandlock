@@ -148,7 +148,10 @@ fn add_read_rules_around_shadowed(
             continue;
         }
         let child = path.join(name);
-        if shadowed_files().any(|f| f == child) || crate::procfs::is_supervised_proc_grant(&child) {
+        if shadowed_files().any(|f| f == child)
+            || crate::procfs::is_supervised_proc_grant(&child)
+            || crate::sysfs::is_supervised_sys_grant(&child)
+        {
             continue;
         }
         // An entry that vanished or cannot be referenced costs only itself.
@@ -166,6 +169,50 @@ fn add_read_rules_around_shadowed(
         }
     }
     add_file_beneath_rule(ruleset, dir, path, AccessFs::ReadDir)
+}
+
+/// Install a grant on an ancestor of /sys as rules on its other entries. A
+/// rule on `dir` would reach sysfs by any magic link the supervisor's probe
+/// refuses to follow. `dir` keeps only its directory rights, so a file
+/// created directly in it afterwards cannot be opened.
+fn add_rules_around_sysfs(
+    mut ruleset: RulesetCreated,
+    dir: File,
+    path: &Path,
+    access: BitFlags<AccessFs>,
+) -> Result<RulesetCreated, ConfinementError> {
+    use nix::fcntl::OFlag;
+    let fail = |e| ConfinementError::Landlock(format!("read dir {:?}: {}", path, e));
+    let mut entries = nix::dir::Dir::openat(
+        Some(dir.as_raw_fd()),
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map_err(fail)?;
+    for entry in entries.iter().flatten() {
+        let name = Path::new(std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()));
+        if name == Path::new(".") || name == Path::new("..") {
+            continue;
+        }
+        let child = path.join(name);
+        if crate::sysfs::is_supervised_sys_grant(&child) {
+            continue;
+        }
+        let Ok(file) = open_at(dir.as_raw_fd(), name, libc::O_NOFOLLOW) else {
+            continue;
+        };
+        if file.metadata().is_ok_and(|m| m.is_symlink()) {
+            continue;
+        }
+        if crate::sysfs::is_above_sysfs(&child) {
+            ruleset = add_rules_around_sysfs(ruleset, file, &child, access)?;
+        } else {
+            let _ = add_file_beneath_rule(&mut ruleset, file, &child, access);
+        }
+    }
+    let directory_only = access & !AccessFs::from_file(landlock::ABI::V9);
+    add_file_beneath_rule(ruleset, dir, path, directory_only)
 }
 
 // ============================================================
@@ -489,12 +536,20 @@ fn confine_inner(
     // removes directory-only rights for non-directory paths.
     for grant in &policy.fs_writable {
         let path = grant_path(grant)?;
-        if served && crate::procfs::is_supervised_proc_grant(&path) {
+        if served
+            && (crate::procfs::is_supervised_proc_grant(&path)
+                || crate::sysfs::is_supervised_sys_grant(&path))
+        {
             continue;
         }
-        if let Some(file) = open_grant(grant, &path, chroot_root)? {
-            ruleset = add_file_beneath_rule(ruleset, file, &path, handled_access_fs)?;
-        }
+        let Some(file) = open_grant(grant, &path, chroot_root)? else {
+            continue;
+        };
+        ruleset = if served && crate::sysfs::is_above_sysfs(&path) {
+            add_rules_around_sysfs(ruleset, file, &path, handled_access_fs)?
+        } else {
+            add_file_beneath_rule(ruleset, file, &path, handled_access_fs)?
+        };
     }
 
     for grant in &policy.fs_readable {
@@ -504,6 +559,7 @@ fn confine_inner(
         // there is, so it stays.
         if served
             && (crate::procfs::is_supervised_proc_grant(&path)
+                || crate::sysfs::is_supervised_sys_grant(&path)
                 || shadowed_files().any(|f| f == path))
         {
             continue;
@@ -551,13 +607,13 @@ fn confine_inner(
             let _ = add_path_beneath_rule(&mut ruleset, "/dev/dri", handled_access_fs);
         }
 
-        // Read-only access to GPU sysfs/procfs
-        for path in &[
-            "/proc/driver/nvidia",
-            "/sys/bus/pci/devices",
-            "/sys/module/nvidia",
-        ] {
-            let _ = add_path_beneath_rule(&mut ruleset, path, READ_ACCESS);
+        let _ = add_path_beneath_rule(&mut ruleset, "/proc/driver/nvidia", READ_ACCESS);
+        // A supervisor serves the selected devices alone; a rule here would
+        // list every PCI device on the host.
+        if !served {
+            for path in crate::sysfs::UNSUPERVISED_GPU_GRANTS {
+                let _ = add_path_beneath_rule(&mut ruleset, path, READ_ACCESS);
+            }
         }
     }
 

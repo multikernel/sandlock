@@ -2803,6 +2803,10 @@ impl Sandbox {
                 notif_wait_killable,
                 time_offset: time_offset.unwrap_or(0),
                 num_cpus: self.num_cpus,
+                sysfs: crate::sysfs::SysView::new(
+                    self.num_cpus,
+                    self.gpu_devices.as_deref().map(crate::sysfs::gpu_roots),
+                ),
                 chroot_root: chroot_root.clone(),
                 chroot_readable: self.fs_readable.clone(),
                 chroot_writable: self.fs_writable.clone(),
