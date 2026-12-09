@@ -387,6 +387,11 @@ fn serve(view: &SysView, real: &Path, source: &Path, flags: u64) -> Option<Notif
         SysEntry::Ancestor | SysEntry::Host => None,
         // The host file fails a directory open with the right error.
         SysEntry::Generated(_) if flags as i32 & libc::O_DIRECTORY != 0 => None,
+        // SECCOMP_ADDFD uses fget(), which rejects O_PATH descriptors, and a
+        // readable memfd in place of one would not be the sysfs object.
+        SysEntry::Generated(_) if flags as i32 & libc::O_PATH != 0 => {
+            Some(NotifAction::Errno(libc::EOPNOTSUPP))
+        }
         SysEntry::Generated(file) => Some(match view.render(file, source) {
             Ok(content) => NotifAction::inject_bytes_for_open(&content, flags),
             Err(e) => NotifAction::Errno(e.raw_os_error().unwrap_or(libc::EIO)),

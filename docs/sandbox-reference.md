@@ -576,7 +576,9 @@ parse_ports([80, "443", "8000-8005"])
    under `/sys/class/net`. With `gpu_devices`, the PCI directories of
    the selected GPUs and `/sys/module/nvidia` are added and need no
    grant of their own. Everything else does not exist: it is absent from
-   listings and answers `ENOENT`. The view is read-only even under a
+   listings and answers `ENOENT`. An `O_PATH` open of a file the
+   supervisor generates returns `EOPNOTSUPP`, because seccomp cannot
+   inject that descriptor type. The view is read-only even under a
    write grant, and a write grant on `/` covers every entry of `/`
    except `/sys`: a file created directly in `/` afterwards cannot be
    opened. A grant narrower than `/sys` narrows the view and must

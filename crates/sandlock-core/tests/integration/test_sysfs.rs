@@ -135,6 +135,25 @@ async fn cpu_cap_clamps_cpufreq_policy_members() {
 }
 
 #[tokio::test]
+async fn generated_file_refuses_o_path() {
+    let script = r#"
+import errno, os
+path = '/sys/devices/system/cpu/online'
+try:
+    os.open(path, os.O_PATH)
+except OSError as e:
+    assert e.errno == errno.EOPNOTSUPP, e
+else:
+    raise AssertionError('O_PATH open of a generated file')
+with open(path) as f:
+    assert f.read() == '0-1\n'
+"#;
+    let mut policy = base().num_cpus(2).build().unwrap();
+    let result = policy.run(&["python3", "-c", script]).await.unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+}
+
+#[tokio::test]
 async fn narrow_grant_narrows_the_view() {
     let policy = Sandbox::builder()
         .fs_read("/usr")
