@@ -20,10 +20,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::network::materialize::{parse_port_from_sockaddr, set_port_in_sockaddr};
 use crate::network::Protocol;
 use crate::seccomp::notif::{read_child_mem, write_child_mem, NotifAction};
 use crate::seccomp::state::NetworkState;
-use crate::sys::structs::{SeccompNotif, AF_INET, AF_INET6};
+use crate::sys::structs::SeccompNotif;
 
 // ============================================================
 // PortMap — tracks virtual-to-real port mappings
@@ -121,6 +122,12 @@ impl PortMap {
             .copied()
     }
 
+    /// Whether any bind of `protocol` landed on a port other than the one asked for.
+    pub fn has_remaps(&self, protocol: Protocol) -> bool {
+        self.ports(protocol)
+            .is_some_and(|ports| !ports.real_to_virtual.is_empty())
+    }
+
     /// The remapped ports, virtual to real.
     pub fn mappings(&self) -> PortMappings {
         PortMappings {
@@ -139,35 +146,6 @@ impl PortMap {
     /// True when the sandbox has bound no port.
     pub fn is_empty(&self) -> bool {
         self.tcp.bound_ports.is_empty() && self.udp.bound_ports.is_empty()
-    }
-}
-
-// ============================================================
-// Port extraction from sockaddr
-// ============================================================
-
-/// Extract the port number from a sockaddr buffer (AF_INET or AF_INET6).
-/// Returns None for non-IP address families.
-fn extract_port(bytes: &[u8]) -> Option<u16> {
-    if bytes.len() < 4 {
-        return None;
-    }
-    let family = u16::from_ne_bytes([bytes[0], bytes[1]]) as u32;
-    match family {
-        f if f == AF_INET || f == AF_INET6 => {
-            // Port is bytes 2-3 in network byte order (big endian)
-            Some(u16::from_be_bytes([bytes[2], bytes[3]]))
-        }
-        _ => None,
-    }
-}
-
-/// Write a modified port back into a sockaddr buffer at the port offset.
-fn set_port_in_sockaddr(bytes: &mut [u8], port: u16) {
-    if bytes.len() >= 4 {
-        let port_bytes = port.to_be_bytes();
-        bytes[2] = port_bytes[0];
-        bytes[3] = port_bytes[1];
     }
 }
 
@@ -244,7 +222,7 @@ pub(crate) async fn handle_bind(
     // A port of zero is still a meaningful requested TCP port and must pass
     // through both bind policy layers before the kernel selects an ephemeral
     // real port.
-    let virtual_port = match extract_port(&bytes) {
+    let virtual_port = match parse_port_from_sockaddr(&bytes) {
         Some(p) => p,
         None => return bind_verbatim(&dup_fd, &bytes, addr_len),
     };
@@ -371,7 +349,7 @@ fn query_local_port(fd: &OwnedFd) -> Option<u16> {
     }
     let bytes =
         unsafe { std::slice::from_raw_parts(&storage as *const _ as *const u8, len as usize) };
-    extract_port(bytes)
+    parse_port_from_sockaddr(bytes)
 }
 
 // ============================================================
@@ -435,7 +413,7 @@ pub(crate) async fn handle_getsockname(
     };
 
     if let (Some(real_port), Some(protocol)) = (
-        extract_port(&bytes),
+        parse_port_from_sockaddr(&bytes),
         crate::network::query_socket_protocol(dup_fd.as_raw_fd()),
     ) {
         let ns = network.lock().await;
@@ -520,49 +498,5 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.tcp, HashMap::from([(8080, 8080)]));
         assert_eq!(seen.udp, HashMap::from([(53, 40001)]));
-    }
-
-    #[test]
-    fn test_extract_port_ipv4() {
-        // AF_INET = 2, port 8080 (0x1F90) in network byte order
-        let mut buf = vec![0u8; 16];
-        let family = (AF_INET as u16).to_ne_bytes();
-        buf[0] = family[0];
-        buf[1] = family[1];
-        buf[2] = 0x1F; // port high byte
-        buf[3] = 0x90; // port low byte
-        assert_eq!(extract_port(&buf), Some(8080));
-    }
-
-    #[test]
-    fn test_extract_port_ipv6() {
-        let mut buf = vec![0u8; 28];
-        let family = (AF_INET6 as u16).to_ne_bytes();
-        buf[0] = family[0];
-        buf[1] = family[1];
-        buf[2] = 0x00;
-        buf[3] = 0x50; // port 80
-        assert_eq!(extract_port(&buf), Some(80));
-    }
-
-    #[test]
-    fn test_extract_port_unix() {
-        // AF_UNIX = 1
-        let buf = vec![1, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(extract_port(&buf), None);
-    }
-
-    #[test]
-    fn test_extract_port_too_short() {
-        let buf = vec![2, 0];
-        assert_eq!(extract_port(&buf), None);
-    }
-
-    #[test]
-    fn test_set_port_in_sockaddr() {
-        let mut buf = vec![0u8; 16];
-        set_port_in_sockaddr(&mut buf, 443);
-        assert_eq!(buf[2], 0x01);
-        assert_eq!(buf[3], 0xBB);
     }
 }

@@ -344,23 +344,10 @@ fn connect_dup(fd: RawFd, addr: &[u8]) -> NotifAction {
 
 #[cfg(test)]
 mod tests {
+    use super::super::materialize::v4_sockaddr;
     use super::*;
 
     // --- plan_connect_target tests (connect decide phase) ---
-
-    fn v4_sockaddr(ip: [u8; 4], port: u16) -> Vec<u8> {
-        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        sa.sin_family = libc::AF_INET as u16;
-        sa.sin_port = port.to_be();
-        sa.sin_addr.s_addr = u32::from_ne_bytes(ip);
-        unsafe {
-            std::slice::from_raw_parts(
-                &sa as *const _ as *const u8,
-                std::mem::size_of::<libc::sockaddr_in>(),
-            )
-        }
-        .to_vec()
-    }
 
     fn v6_sockaddr(port: u16) -> Vec<u8> {
         let mut sa6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
