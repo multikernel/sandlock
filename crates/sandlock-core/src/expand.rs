@@ -47,9 +47,19 @@ fn resolve_home_from(env: Option<&str>, passwd: Option<&str>) -> Result<String, 
 /// `/` is rejected alongside the relative and empty cases: it is nobody's home,
 /// and expanding it would turn `write = ["${HOME}"]` into a grant over the
 /// entire filesystem, which is the one thing a sandbox must never hand out by
-/// accident.
+/// accident. So is any other spelling of it, such as `//`, `/.` or `/..`.
 fn is_usable_home(dir: &str) -> bool {
-    dir.starts_with('/') && !dir.trim_end_matches('/').is_empty()
+    use std::path::{Component, Path};
+    let path = Path::new(dir);
+    let mut depth = 0usize;
+    for c in path.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    path.is_absolute() && depth > 0
 }
 
 /// Expand `${HOME}` in one profile path value.
@@ -196,7 +206,13 @@ mod tests {
     fn resolve_home_refuses_the_filesystem_root() {
         // `/` is absolute but is nobody's home, and expanding it would turn
         // `write = ["${HOME}"]` into a grant over the whole filesystem.
-        for env in [Some("/"), Some("//")] {
+        for env in [
+            Some("/"),
+            Some("//"),
+            Some("/."),
+            Some("/.."),
+            Some("/home/.."),
+        ] {
             assert_eq!(
                 resolve_home_from(env, Some("/passwd/home")).unwrap(),
                 "/passwd/home",
