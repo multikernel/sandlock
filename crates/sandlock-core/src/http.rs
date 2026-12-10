@@ -130,8 +130,14 @@ impl HttpRule {
             return false;
         }
         // Path match: normalize to prevent encoding/traversal bypasses.
-        let normalized = normalize_path(path);
-        prefix_or_exact_match(&self.path, &normalized)
+        let (normalized, names_dir) = normalize_path_and_dir(path);
+        if prefix_or_exact_match(&self.path, &normalized) {
+            return true;
+        }
+        // Normalizing drops a trailing slash, so `/admin/` arrives here as
+        // `/admin`. It names the directory a `/admin/*` rule covers, so match
+        // it again with the slash put back.
+        names_dir && normalized != "/" && prefix_or_exact_match(&self.path, &(normalized + "/"))
     }
 }
 
@@ -154,6 +160,14 @@ fn same_host(a: &str, b: &str) -> bool {
 /// - Resolves `.` and `..` segments
 /// - Ensures the path starts with `/`
 pub fn normalize_path(path: &str) -> String {
+    normalize_path_and_dir(path).0
+}
+
+/// [`normalize_path`], plus whether the path names a directory: its last
+/// segment is empty, `.`, or `..`, as in `/admin/`, `/admin/.`, or
+/// `/admin/x/..`. The normalized form has no trailing slash, so this is the
+/// only record of one.
+fn normalize_path_and_dir(path: &str) -> (String, bool) {
     // 1. Percent-decode
     let mut decoded = String::with_capacity(path.len());
     let mut chars = path.bytes();
@@ -193,11 +207,13 @@ pub fn normalize_path(path: &str) -> String {
         }
     }
 
+    let names_dir = matches!(decoded.rsplit('/').next(), Some("" | "." | ".."));
+
     // 3. Reconstruct with leading /
     let mut result = String::with_capacity(decoded.len());
     result.push('/');
     result.push_str(&segments.join("/"));
-    result
+    (result, names_dir)
 }
 
 /// Simple prefix or exact matching for paths. Supports trailing `*` as a prefix match.
@@ -432,6 +448,31 @@ mod tests {
         assert!(!rule.matches("GET", "example.com..", "/foo"));
     }
 
+    #[test]
+    fn matches_prefix_rule_on_the_directory_itself() {
+        // `/admin/` names the directory `/admin/*` covers, however it is
+        // spelled; `/admin` and `/administrator/` are other paths.
+        let rule = HttpRule::parse("* */admin/*").unwrap();
+        for path in [
+            "/admin/",
+            "/admin//",
+            "/admin/.",
+            "/admin/x/..",
+            "/admin/x/../",
+            "/admin%2F",
+            "//admin/",
+        ] {
+            assert!(rule.matches("GET", "example.com", path), "{path}");
+        }
+        for path in ["/admin", "/administrator/", "/admin/..", "/", "/other/"] {
+            assert!(!rule.matches("GET", "example.com", path), "{path}");
+        }
+        // An exact rule still ignores a trailing slash.
+        let rule = HttpRule::parse("GET example.com/v1/models").unwrap();
+        assert!(rule.matches("GET", "example.com", "/v1/models/"));
+        assert!(!rule.matches("GET", "example.com", "/v1/"));
+    }
+
     // --- http_acl_check tests ---
 
     #[test]
@@ -603,6 +644,15 @@ mod tests {
         let deny = vec![HttpRule::parse("* evil.com/*").unwrap()];
         assert!(!http_acl_check(&[], &deny, "GET", "evil.com.", "/"));
         assert!(http_acl_check(&[], &deny, "GET", "good.com.", "/"));
+    }
+
+    #[test]
+    fn acl_deny_prevents_trailing_slash_bypass() {
+        // The documented `--http-deny "* */admin/*"` must block the admin
+        // index page, which a client requests as `/admin/`.
+        let deny = vec![HttpRule::parse("* */admin/*").unwrap()];
+        assert!(!http_acl_check(&[], &deny, "GET", "example.com", "/admin/"));
+        assert!(http_acl_check(&[], &deny, "GET", "example.com", "/public/"));
     }
 
     #[test]
