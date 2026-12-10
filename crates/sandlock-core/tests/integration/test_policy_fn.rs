@@ -1168,6 +1168,41 @@ async fn test_policy_fn_deny_sendmmsg_has_no_side_effect() {
     );
 }
 
+/// sendmmsg's vlen is an unsigned int the kernel caps at UIO_MAXIOV, so a
+/// huge one must not make the supervisor decode an entry per unit of it.
+#[tokio::test]
+async fn test_policy_fn_sendmmsg_huge_vlen_is_bounded() {
+    let out = temp_file("sendmmsg-vlen");
+    // Without a net rule the sandbox refuses AF_INET SOCK_DGRAM sockets, so
+    // allow one UDP destination; the send itself faults on the NULL vector.
+    let mut policy = base_policy()
+        .net_allow("udp://127.0.0.1:9")
+        .policy_fn(PolicyFn::new(|_event, _ctx| Verdict::Allow))
+        .build()
+        .unwrap();
+    let script = format!(
+        concat!(
+            "import ctypes, socket\n",
+            "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n",
+            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+            "ret = libc.sendmmsg(s.fileno(), None, ctypes.c_uint(0xFFFFFFFF), 0)\n",
+            "open('{out}', 'w').write(f'ret={{ret}} errno={{ctypes.get_errno()}}')\n",
+        ),
+        out = out.display()
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        policy.run_interactive(&["python3", "-c", &script]),
+    )
+    .await
+    .expect("a huge sendmmsg vlen held up the supervisor")
+    .unwrap();
+    assert!(result.success());
+    let content = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(content, format!("ret=-1 errno={}", libc::EFAULT));
+}
+
 #[tokio::test]
 async fn verdict_timeout_denies_late_allow() {
     let policy = base_policy()

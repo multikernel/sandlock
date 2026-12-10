@@ -2545,7 +2545,10 @@ fn decode_sendmmsg_extras(
     if nr != libc::SYS_sendmmsg {
         return extras;
     }
-    let vlen = notif.data.args[2] as usize;
+    // The kernel reads vlen as an unsigned int and sends at most UIO_MAXIOV
+    // messages; walking the raw value would keep the supervisor in this loop
+    // for as long as the child likes.
+    let vlen = (notif.data.args[2] as u32 as usize).min(libc::UIO_MAXIOV as usize);
     let base_ptr = notif.data.args[1];
     for i in 1..vlen {
         let entry_ptr = crate::network::materialize::mmsg_entry_ptr(base_ptr, i);
