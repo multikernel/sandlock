@@ -297,9 +297,39 @@ static int cmd_getxattr(int argc, char **argv) {
 }
 
 /* ── setxattr (non-standard: set an extended attribute) ──────── */
+/* An optional <size> is passed as is instead of the value's length. */
 static int cmd_setxattr(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "setxattr: usage: setxattr <file> <name> <value>\n"); return 1; }
-    if (setxattr(argv[0], argv[1], argv[2], strlen(argv[2]), 0) < 0) {
+    if (argc < 3) { fprintf(stderr, "setxattr: usage: setxattr <file> <name> <value> [size]\n"); return 1; }
+    size_t size = argc >= 4 ? (size_t)strtoull(argv[3], NULL, 0) : strlen(argv[2]);
+    if (setxattr(argv[0], argv[1], argv[2], size, 0) < 0) {
+        printf("ERR %d\n", errno);
+        return 1;
+    }
+    printf("OK\n");
+    return 0;
+}
+
+/* ── setxattr-tail (non-standard: value that runs into a hole) ── */
+/*
+ * Places <value> at the very end of a page whose next page is unmapped and
+ * calls setxattr with <size>. A size larger than the value's length makes
+ * the value cross into the hole, so only part of it can be copied: the
+ * kernel fails such a call with EFAULT. The page is unmapped rather than
+ * PROT_NONE because /proc/<pid>/mem reads through PROT_NONE.
+ */
+static int cmd_setxattr_tail(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "setxattr-tail: usage: setxattr-tail <file> <name> <value> <size>\n"); return 1; }
+    size_t n = strlen(argv[2]);
+    size_t size = (size_t)strtoull(argv[3], NULL, 0);
+    long pg = sysconf(_SC_PAGESIZE);
+    if (n > (size_t)pg) { fprintf(stderr, "setxattr-tail: value too long\n"); return 1; }
+    char *map = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED) { perror("setxattr-tail: mmap"); return 1; }
+    if (munmap(map + pg, pg) != 0) { perror("setxattr-tail: munmap"); return 1; }
+    char *value = map + pg - n;
+    memcpy(value, argv[2], n);
+    if (setxattr(argv[0], argv[1], value, size, 0) < 0) {
         printf("ERR %d\n", errno);
         return 1;
     }
@@ -961,6 +991,7 @@ static int dispatch(const char *cmd, int argc, char **argv) {
     if (strcmp(cmd, "access") == 0)         return cmd_access(argc, argv);
     if (strcmp(cmd, "getxattr") == 0)       return cmd_getxattr(argc, argv);
     if (strcmp(cmd, "setxattr") == 0)       return cmd_setxattr(argc, argv);
+    if (strcmp(cmd, "setxattr-tail") == 0)  return cmd_setxattr_tail(argc, argv);
     if (strcmp(cmd, "listxattr") == 0)      return cmd_listxattr(argc, argv);
     if (strcmp(cmd, "fstat-fd") == 0)      return cmd_fstat_fd(argc, argv);
     if (strcmp(cmd, "spawn-loop") == 0)     return cmd_spawn_loop(argc, argv);

@@ -1084,6 +1084,60 @@ async fn test_chroot_write_file() {
     cleanup_rootfs(&rootfs);
 }
 
+/// setxattr under chroot checks the value size before copying it, like the
+/// kernel: an oversized value is E2BIG, one that can only be partly read is
+/// EFAULT, and a normal one is still set.
+#[tokio::test]
+async fn test_chroot_setxattr_checks_value_size() {
+    let rootfs = build_test_rootfs("setxattr-size");
+    fs::write(rootfs.join("tmp/f"), b"").unwrap();
+    let policy = minimal_exec_policy(&rootfs)
+        .fs_write("/tmp")
+        .build()
+        .unwrap();
+    let run = |args: &'static [&'static str]| {
+        let mut policy = policy.clone();
+        async move {
+            let result = policy.run(args).await.unwrap();
+            result.stdout_str().unwrap_or("").trim().to_string()
+        }
+    };
+
+    let huge = run(&[
+        "rootfs-helper",
+        "setxattr",
+        "/tmp/f",
+        "user.big",
+        "x",
+        "1099511627776",
+    ])
+    .await;
+    assert_eq!(huge, format!("ERR {}", libc::E2BIG));
+
+    let set = run(&["rootfs-helper", "setxattr", "/tmp/f", "user.k", "v"]).await;
+    assert_eq!(set, "OK");
+    let get = run(&["rootfs-helper", "getxattr", "/tmp/f", "user.k"]).await;
+    assert_eq!(get, "OK v");
+
+    // A value that ends where an unmapped page begins, with a size that
+    // runs past it, can only be partly read. It must fail with EFAULT,
+    // not be set padded with zeroes.
+    let tail = run(&[
+        "rootfs-helper",
+        "setxattr-tail",
+        "/tmp/f",
+        "user.tail",
+        "abc",
+        "16",
+    ])
+    .await;
+    assert_eq!(tail, format!("ERR {}", libc::EFAULT));
+    let get = run(&["rootfs-helper", "getxattr", "/tmp/f", "user.tail"]).await;
+    assert_eq!(get, format!("ERR {}", libc::ENODATA));
+
+    cleanup_rootfs(&rootfs);
+}
+
 /// Directory opens under chroot + COW must stay inside the chroot.
 #[tokio::test]
 #[cfg(feature = "cow")]
