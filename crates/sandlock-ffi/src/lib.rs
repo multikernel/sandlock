@@ -1624,7 +1624,8 @@ pub unsafe extern "C" fn sandlock_handle_shutdown(
     }
 }
 
-/// Get port mappings as a JSON string (e.g. `{"80":9001,"443":9002}`).
+/// Get virtual-to-real port mappings per protocol as a JSON string
+/// (e.g. `{"tcp":{"80":9001},"udp":{"53":9002}}`).
 /// Returns a C string that must be freed with `sandlock_string_free`.
 /// Returns null if port_remap is not active or no ports are mapped.
 ///

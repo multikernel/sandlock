@@ -352,7 +352,7 @@ Rule shapes:
 | `net_deny`  | `deny`      | `Sequence[str]`         | `()`    | Outbound endpoint denylist. Targets are literal IP/CIDR values; when combined with `net_allow`, denied destinations win. |
 | `net_allow_bind`   | `allow_bind` | `Sequence[int \| str]`  | `()`    | TCP ports the sandbox may bind/listen on (default-deny allowlist). Each entry is a port or a `"lo-hi"` range; only `"*"` allows binding any port and it cannot be mixed with port entries (a listed `0` authorizes only `bind(0)`). Landlock ABI v4+ (TCP only; UDP `bind()` is not separately gated). When combined with `net_deny_bind`, denied ports win.        |
 | `net_deny_bind`    | `deny_bind`  | `Sequence[int \| str]`  | `()`    | TCP ports the sandbox may NOT bind (default-allow denylist; inverse of `net_allow_bind`). Same port syntax. Enforced on the on-behalf `bind()` path (Landlock `BIND_TCP` is relaxed); when combined with `net_allow_bind`, denied ports win.        |
-| `port_remap` | `port_remap` | `bool`                  | `False` | Enable transparent TCP port virtualization. Each sandbox receives an independent virtual port space; conflicting binds are remapped to unique real ports via `pidfd_getfd`. |
+| `port_remap` | `port_remap` | `bool`                  | `False` | Enable transparent TCP and UDP port virtualization. Each sandbox receives an independent virtual port space; conflicting binds are remapped to unique real ports via `pidfd_getfd`. |
 
 Hostnames are resolved once at sandbox creation and pinned via a
 synthetic `/etc/hosts` that is only injected when at least one rule

@@ -1400,7 +1400,7 @@ class Sandbox:
         with self._idle:
             # The wait holds the native sandbox; only signals may run beside it.
             if self._handle is None or self._waiting:
-                return {}
+                return _no_port_mappings()
             return _read_port_mappings(self._handle)
 
     def checkpoint(
@@ -1508,18 +1508,25 @@ class Sandbox:
         return list(self._restore_skipped)
 
 
-def _read_port_mappings(handle) -> dict[int, int]:
-    """Decode {virtual: real} port mappings for a live handle. Shared by
+def _no_port_mappings() -> dict[str, dict[int, int]]:
+    return {"tcp": {}, "udp": {}}
+
+
+def _read_port_mappings(handle) -> dict[str, dict[int, int]]:
+    """Decode per-protocol {virtual: real} port mappings for a live handle. Shared by
     ``Sandbox.ports`` and ``Process.ports``; the caller must hold whatever lock
     guards ``handle`` while invoking this."""
     from ._sdk import _lib
     c_str = _lib.sandlock_handle_port_mappings(handle)
     if not c_str:
-        return {}
+        return _no_port_mappings()
     try:
         import json
         raw = json.loads(c_str.decode())
-        return {int(k): v for k, v in raw.items()}
+        return {
+            protocol: {int(k): v for k, v in raw.get(protocol, {}).items()}
+            for protocol in ("tcp", "udp")
+        }
     finally:
         _lib.sandlock_string_free(c_str)
 
@@ -1649,12 +1656,13 @@ class Process:
                 return None
             return _main_pid(self._handle)
 
-    def ports(self) -> dict[int, int]:
-        """Current virtual→real port mappings while running, else ``{}`` (needs
-        ``port_remap``); ``{}`` too while a :meth:`wait` holds the session."""
+    def ports(self) -> dict[str, dict[int, int]]:
+        """Current virtual→real port mappings while running, keyed by ``"tcp"``
+        and ``"udp"`` (needs ``port_remap``); both empty otherwise, and while a
+        :meth:`wait` holds the session."""
         with self._idle:
             if self._handle is None or self._waiting:
-                return {}
+                return _no_port_mappings()
             return _read_port_mappings(self._handle)
 
     def kill(self) -> None:

@@ -224,6 +224,14 @@ of the child via `pidfd_getfd` (TOCTOU-safe). When a port conflicts, a
 different real port is allocated transparently. Socket tables under `/proc/net` show only sockets held by sandbox tasks,
 with remapped local ports translated back to their virtual values.
 
+TCP and UDP ports are virtualized independently, as on the host: a TCP and
+a UDP bind of the same virtual port each get their own real port. Loopback
+connects and datagram sends (`sendto`, `sendmsg`, `sendmmsg`) to a virtual
+port reach the real one, and `recvfrom` and `recvmsg` report the virtual port
+as the source of a datagram sent from a remapped socket, so a resolver
+accepts the reply. A receive that has to wait on a blocking socket, and
+`recvmmsg`, still report the real port.
+
 Use `sandlock ps` to see all running sandboxes and their port mappings,
 and `sandlock kill` to stop them (see [`cli.md`](cli.md#managing-running-sandboxes)).
 

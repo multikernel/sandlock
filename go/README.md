@@ -278,7 +278,7 @@ func (p *Process) ProcessGroups() ([]int, error) // groups that still have membe
 func (p *Process) Pause() error           // SIGSTOP to every process group
 func (p *Process) Resume() error          // SIGCONT
 func (p *Process) Kill() error            // SIGKILL
-func (p *Process) Ports() (map[int]int, error) // virtual→real, with PortRemap
+func (p *Process) Ports() (PortMappings, error) // virtual→real per protocol, with PortRemap
 func (p *Process) Close() error           // release the handle (ends the session), close piped streams
 
 // Kill, Pause and Resume work while another goroutine is blocked in Wait or Join.

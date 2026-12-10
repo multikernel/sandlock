@@ -20,7 +20,7 @@ use super::unix::{
     mmsg_entry_named_unix_path, sendmmsg_named_unix_on_behalf, sendto_named_unix_on_behalf,
     sendto_pinned_unix_on_behalf, unix_sendmsg_gate,
 };
-use super::verdict::{check_ip_destination, classify_send_path, DestShape, Destination, SendPath};
+use super::verdict::{classify_destination, classify_send_path, DestShape, Destination, SendPath};
 use super::{query_socket_protocol, socket_is_unix, Protocol};
 
 // ============================================================
@@ -78,7 +78,9 @@ pub(super) async fn sendto_on_behalf(
             Some(p) => p,
             None => return NotifAction::Errno(ECONNREFUSED),
         };
-        let held = match check_ip_destination(ctx, notif.pid, protocol, ip, dest_port).await {
+        let (verdict, real_port) =
+            check_and_remap_destination(ctx, notif.pid, protocol, ip, dest_port).await;
+        let held = match verdict {
             Destination::Allowed => false,
             Destination::Held => true,
             Destination::Rejected(e) => return NotifAction::Errno(e),
@@ -100,6 +102,7 @@ pub(super) async fn sendto_on_behalf(
             addr: addr_bytes,
             _scm_fds: Vec::new(),
             _pinned: None,
+            real_port,
         };
         let blocking = wants_blocking(dup_fd.as_raw_fd(), flags);
         prepare_send(dup_fd, m, flags, blocking).held_if(held)
@@ -177,6 +180,7 @@ pub(super) async fn sendto_on_behalf(
                             addr: addr_bytes,
                             _scm_fds: Vec::new(),
                             _pinned: None,
+                            real_port: None,
                         };
                         let blocking = wants_blocking(dup_fd.as_raw_fd(), flags);
                         prepare_send(dup_fd, m, flags, blocking)
@@ -359,6 +363,7 @@ async fn send_msghdr_on_behalf(
     // destination validated on the immune copy before the send.
     let connected = hdr.connected();
     let mut held = false;
+    let mut real_port = None;
     let addr_bytes = if connected {
         Vec::new()
     } else {
@@ -384,11 +389,14 @@ async fn send_msghdr_on_behalf(
         // A non-connected IP send must have a resolved protocol to key the
         // per-protocol allowlist. If it couldn't be resolved, fail closed.
         let protocol = protocol.ok_or(ECONNREFUSED)?;
-        match check_ip_destination(ctx, notif.pid, protocol, ip, dest_port).await {
+        let (verdict, remapped) =
+            check_and_remap_destination(ctx, notif.pid, protocol, ip, dest_port).await;
+        match verdict {
             Destination::Allowed => {}
             Destination::Held => held = true,
             Destination::Rejected(e) => return Err(e),
         }
+        real_port = remapped;
     }
 
     // Translate SCM_RIGHTS / reject creds only for a unix socket; an IP socket's
@@ -402,7 +410,26 @@ async fn send_msghdr_on_behalf(
         socket_is_unix(dup_fd.as_raw_fd()),
         None,
     )
-    .map(|m| (m, held))
+    .map(|m| (MaterializedMsg { real_port, ..m }, held))
+}
+
+/// Judge a destination by the port the child named, and look up the real
+/// port behind it when that names a remapped loopback bind of this sandbox.
+async fn check_and_remap_destination(
+    ctx: &Arc<SupervisorCtx>,
+    pid: u32,
+    protocol: Protocol,
+    ip: std::net::IpAddr,
+    port: Option<u16>,
+) -> (Destination, Option<u16>) {
+    let ns = ctx.network.lock().await;
+    let verdict = classify_destination(ctx, &ns, pid, protocol, ip, port).await;
+    let real_port = if ctx.policy.features.port_remap && ip.is_loopback() {
+        port.and_then(|p| ns.port_map.get_real(protocol, p))
+    } else {
+        None
+    };
+    (verdict, real_port)
 }
 
 // ============================================================

@@ -505,7 +505,7 @@ fn test_control_no_supervisor() {
                 serde_json::Value::Object(Default::default()),
             )
             .expect("ports");
-            assert_eq!(ports.data, Some(serde_json::json!({})));
+            assert_eq!(ports.data, Some(serde_json::json!({"tcp": {}, "udp": {}})));
         }
         Err(e) => {
             let stderr_output = child_stderr(&mut child);
@@ -535,8 +535,8 @@ fn test_control_ports_verb() {
                     assert!(r.ok, "ports verb should succeed: {:?}", r.err);
                     // With no port forwarding configured, the map should be empty.
                     if let Some(data) = r.data {
-                        let map: std::collections::HashMap<u16, u16> =
-                            serde_json::from_value(data).unwrap_or_default();
+                        let map: sandlock_core::PortMappings =
+                            serde_json::from_value(data).expect("per-protocol port mappings");
                         assert!(
                             map.is_empty(),
                             "ports map should be empty when no port forwarding configured"
@@ -583,6 +583,56 @@ fn test_control_ps_ports_column() {
     }
 
     let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A UDP bind that had to move off a host-occupied port is listed by `ps`
+/// with its protocol.
+#[test]
+fn test_control_ps_shows_a_remapped_udp_port() {
+    let host_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = host_socket.local_addr().unwrap().port();
+    let name = format!("test-ctrl-psudp-{}", std::process::id());
+    let script = format!(
+        "import socket, time\n\
+         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+         s.bind(('127.0.0.1', {port}))\n\
+         time.sleep(30)\n"
+    );
+    let mut args = vec!["run", "--name", &name, "--port-remap"];
+    args.extend(["--net-allow", "127.0.0.1:*"]);
+    for dir in ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/dev"] {
+        if std::path::Path::new(dir).exists() {
+            args.extend(["-r", dir]);
+        }
+    }
+    args.extend(["--", "python3", "-c", &script]);
+    let mut child = sandlock_bin()
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sandlock");
+
+    let entry = format!("{port}/udp→");
+    let mut listing = String::new();
+    for _ in 0..20 {
+        let out = sandlock_bin().args(["ps"]).output().expect("sandlock ps");
+        listing = String::from_utf8_lossy(&out.stdout).into_owned();
+        if listing.contains(&entry) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let row = listing.lines().find(|line| line.contains(&name));
+    let listed = row.is_some_and(|line| line.contains(&entry));
+    let _ = child.kill();
+    if !listed {
+        panic!(
+            "ps should list {entry} for {name}: {listing}; child stderr: {}",
+            child_stderr(&mut child)
+        );
+    }
     let _ = child.wait();
 }
 

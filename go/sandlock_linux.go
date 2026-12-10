@@ -1349,34 +1349,44 @@ func (p *Process) Resume() error { return p.signal(syscall.SIGCONT) }
 // another goroutine still returns nil.
 func (p *Process) Kill() error { return p.signal(syscall.SIGKILL) }
 
-// Ports returns the current virtual-to-real TCP port mappings while the
+// PortMappings holds virtual-to-real port mappings per transport protocol.
+type PortMappings struct {
+	TCP map[int]int
+	UDP map[int]int
+}
+
+// Ports returns the current virtual-to-real port mappings while the
 // process is running. It is non-empty only when PortRemap is enabled and at
 // least one port has been remapped.
-func (p *Process) Ports() (map[int]int, error) {
+func (p *Process) Ports() (PortMappings, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// While a Wait holds the handle, reading port mappings would alias it;
 	// report empty rather than touch the handle concurrently.
+	out := PortMappings{TCP: map[int]int{}, UDP: map[int]int{}}
 	if p.h == nil || p.waiting > 0 {
-		return map[int]int{}, nil
+		return out, nil
 	}
 	c := C.sandlock_handle_port_mappings(p.h)
 	if c == nil {
-		return map[int]int{}, nil
+		return out, nil
 	}
 	raw := C.GoString(c)
 	C.sandlock_string_free(c)
 
-	var m map[string]int
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		return nil, fmt.Errorf("sandlock: parsing port mappings: %w", err)
+	// encoding/json parses the decimal object keys into the int map keys.
+	var m struct {
+		TCP map[int]int `json:"tcp"`
+		UDP map[int]int `json:"udp"`
 	}
-	out := make(map[int]int, len(m))
-	for k, v := range m {
-		var vp int
-		if _, err := fmt.Sscanf(k, "%d", &vp); err == nil {
-			out[vp] = v
-		}
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return out, fmt.Errorf("sandlock: parsing port mappings: %w", err)
+	}
+	for vp, rp := range m.TCP {
+		out.TCP[vp] = rp
+	}
+	for vp, rp := range m.UDP {
+		out.UDP[vp] = rp
 	}
 	return out, nil
 }

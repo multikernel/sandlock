@@ -132,7 +132,11 @@ pub(crate) async fn serve_entry(
             if flags_i & libc::O_DIRECTORY != 0 {
                 return NotifAction::Errno(libc::ENOTDIR);
             }
-            let ports = ctx.network.lock().await.port_map.real_to_virtual.clone();
+            let protocol = match file {
+                net::NetFile::Udp | net::NetFile::Udp6 => crate::network::Protocol::Udp,
+                _ => crate::network::Protocol::Tcp,
+            };
+            let ports = ctx.network.lock().await.port_map.real_to_virtual(protocol);
             let content = match net::render(file, &ctx.processes, &ports, &ctx.netlink, &ctx.policy)
             {
                 Ok(content) => content,

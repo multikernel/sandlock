@@ -23,7 +23,7 @@ pub(crate) const MAX_SEND_BUF: usize = 64 << 20;
 /// being silently truncated into a partial cmsg chain (`SCM_MAX_FD` is 253 fds
 /// ≈ 1 KiB, so 16 KiB is far above any legitimate use while bounding supervisor
 /// memory per trapped send).
-const MAX_CONTROL_BUF: usize = 16 << 10;
+pub(crate) const MAX_CONTROL_BUF: usize = 16 << 10;
 
 // ============================================================
 // parse_ip_from_sockaddr — parse IP from a sockaddr byte buffer
@@ -256,6 +256,11 @@ pub(crate) fn classify_dest_shape(addr_bytes: &[u8]) -> DestShape {
 /// 8-byte pointer/length fields, one (u32 + pad) `msg_namelen`, and the
 /// trailing (i32 + pad) `msg_flags` = 56 bytes.
 pub(crate) const MSGHDR_SIZE: usize = 56;
+pub(crate) const MSGHDR_NAMELEN: usize = 8;
+pub(crate) const MSGHDR_CONTROLLEN: usize = 40;
+pub(crate) const MSGHDR_FLAGS: usize = 48;
+/// The kernel's UIO_MAXIOV.
+const MAX_IOVECS: usize = 1024;
 
 /// One `struct msghdr` copied out of child memory. The single place the LP64
 /// field offsets are known; every consumer of a child msghdr goes through
@@ -279,11 +284,19 @@ impl ChildMsghdr {
         }
         Some(ChildMsghdr {
             name_ptr: u64::from_ne_bytes(bytes[0..8].try_into().unwrap()),
-            namelen: u32::from_ne_bytes(bytes[8..12].try_into().unwrap()),
+            namelen: u32::from_ne_bytes(
+                bytes[MSGHDR_NAMELEN..MSGHDR_NAMELEN + 4]
+                    .try_into()
+                    .unwrap(),
+            ),
             iov_ptr: u64::from_ne_bytes(bytes[16..24].try_into().unwrap()),
             iovlen: u64::from_ne_bytes(bytes[24..32].try_into().unwrap()),
             control_ptr: u64::from_ne_bytes(bytes[32..40].try_into().unwrap()),
-            controllen: u64::from_ne_bytes(bytes[40..48].try_into().unwrap()),
+            controllen: u64::from_ne_bytes(
+                bytes[MSGHDR_CONTROLLEN..MSGHDR_CONTROLLEN + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
         })
     }
 
@@ -294,6 +307,26 @@ impl ChildMsghdr {
             Ok(b) => Self::parse(&b).ok_or(libc::EFAULT),
             Err(_) => Err(libc::EFAULT),
         }
+    }
+
+    /// Copy the message's `(base, len)` buffer list out of child memory.
+    pub(crate) fn iovecs(
+        &self,
+        notif: &SeccompNotif,
+        notif_fd: RawFd,
+    ) -> Result<Vec<(u64, usize)>, i32> {
+        let count = (self.iovlen as usize).min(MAX_IOVECS);
+        let bytes = read_child_mem(notif_fd, notif.id, notif.pid, self.iov_ptr, count * 16)
+            .map_err(|_| libc::EIO)?;
+        Ok(bytes
+            .chunks_exact(16)
+            .map(|iov| {
+                (
+                    u64::from_ne_bytes(iov[..8].try_into().unwrap()),
+                    u64::from_ne_bytes(iov[8..].try_into().unwrap()) as usize,
+                )
+            })
+            .collect())
     }
 
     /// True when the message carries no destination (connected-socket send):
@@ -333,10 +366,7 @@ pub(crate) fn materialize_msg(
     translate_unix_control: bool,
     pinned: Option<OwnedFd>,
 ) -> Result<MaterializedMsg, i32> {
-    let iovlen = (hdr.iovlen as usize).min(1024);
-    let iov_bytes = read_child_mem(notif_fd, notif.id, notif.pid, hdr.iov_ptr, iovlen * 16)
-        .map_err(|_| libc::EIO)?;
-    let data = flatten_iovecs(notif, notif_fd, &iov_bytes, iovlen)?;
+    let data = flatten_iovecs(notif, notif_fd, &hdr.iovecs(notif, notif_fd)?)?;
     let (control, scm_fds) = materialize_control(
         notif,
         notif_fd,
@@ -350,6 +380,7 @@ pub(crate) fn materialize_msg(
         addr,
         _scm_fds: scm_fds,
         _pinned: pinned,
+        real_port: None,
     })
 }
 
@@ -365,26 +396,31 @@ pub(crate) struct MaterializedMsg {
     pub(crate) addr: Vec<u8>,
     pub(crate) _scm_fds: Vec<OwnedFd>,
     pub(crate) _pinned: Option<OwnedFd>,
+    /// Real port behind a remapped loopback destination. Kept apart from
+    /// `addr` so the policy callback is shown the virtual port.
+    pub(crate) real_port: Option<u16>,
 }
 
-/// Read a child's iovec array (`iov_bytes` = the raw `struct iovec[]`) and
-/// concatenate the referenced buffers into one owned payload, capped at
-/// `MAX_SEND_BUF` total so a hostile child can't OOM the supervisor. A null
+impl MaterializedMsg {
+    pub(crate) fn into_remapped(mut self) -> Self {
+        if let Some(port) = self.real_port.take() {
+            set_port_in_sockaddr(&mut self.addr, port);
+        }
+        self
+    }
+}
+
+/// Concatenate the buffers a child's iovec list references into one owned
+/// payload, capped at `MAX_SEND_BUF` total so a hostile child can't OOM the
+/// supervisor. A null
 /// base or zero length contributes nothing (matching the prior per-iovec copy).
 fn flatten_iovecs(
     notif: &SeccompNotif,
     notif_fd: RawFd,
-    iov_bytes: &[u8],
-    iovlen: usize,
+    iovecs: &[(u64, usize)],
 ) -> Result<Vec<u8>, i32> {
     let mut data: Vec<u8> = Vec::new();
-    for i in 0..iovlen {
-        let off = i * 16;
-        if off + 16 > iov_bytes.len() {
-            break;
-        }
-        let base = u64::from_ne_bytes(iov_bytes[off..off + 8].try_into().unwrap());
-        let len = u64::from_ne_bytes(iov_bytes[off + 8..off + 16].try_into().unwrap()) as usize;
+    for &(base, len) in iovecs {
         if base == 0 || len == 0 {
             continue;
         }
@@ -399,8 +435,67 @@ fn flatten_iovecs(
 }
 
 #[cfg(test)]
+pub(crate) fn v4_sockaddr(ip: [u8; 4], port: u16) -> Vec<u8> {
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sa.sin_family = libc::AF_INET as u16;
+    sa.sin_port = port.to_be();
+    sa.sin_addr.s_addr = u32::from_ne_bytes(ip);
+    unsafe {
+        std::slice::from_raw_parts(
+            &sa as *const _ as *const u8,
+            std::mem::size_of::<libc::sockaddr_in>(),
+        )
+    }
+    .to_vec()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_port_ipv4() {
+        // AF_INET = 2, port 8080 (0x1F90) in network byte order
+        let mut buf = vec![0u8; 16];
+        let family = (AF_INET as u16).to_ne_bytes();
+        buf[0] = family[0];
+        buf[1] = family[1];
+        buf[2] = 0x1F; // port high byte
+        buf[3] = 0x90; // port low byte
+        assert_eq!(parse_port_from_sockaddr(&buf), Some(8080));
+    }
+
+    #[test]
+    fn parse_port_ipv6() {
+        let mut buf = vec![0u8; 28];
+        let family = (AF_INET6 as u16).to_ne_bytes();
+        buf[0] = family[0];
+        buf[1] = family[1];
+        buf[2] = 0x00;
+        buf[3] = 0x50; // port 80
+        assert_eq!(parse_port_from_sockaddr(&buf), Some(80));
+    }
+
+    #[test]
+    fn parse_port_unix() {
+        // AF_UNIX = 1
+        let buf = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_port_from_sockaddr(&buf), None);
+    }
+
+    #[test]
+    fn parse_port_too_short() {
+        let buf = vec![2, 0];
+        assert_eq!(parse_port_from_sockaddr(&buf), None);
+    }
+
+    #[test]
+    fn set_port_rewrites_only_the_port() {
+        let mut buf = vec![0u8; 16];
+        set_port_in_sockaddr(&mut buf, 443);
+        assert_eq!(buf[2], 0x01);
+        assert_eq!(buf[3], 0xBB);
+    }
 
     // --- translate_scm_rights tests (control-buffer parsing, child-controlled) ---
 
