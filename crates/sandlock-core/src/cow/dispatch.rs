@@ -33,9 +33,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::arch;
 use crate::cow::result::link_result;
-use crate::cow::seccomp::{
-    branch_errno, CopyUp, CowCopyPlan, CowOpenPlan, ReadlinkOutcome, SeccompCowBranch,
-};
+use crate::cow::seccomp::{branch_errno, CopyUp, CowCopyPlan, CowOpenPlan, SeccompCowBranch};
 use crate::error::BranchError;
 use crate::procfs::{build_dirent64, DT_DIR, DT_LNK, DT_REG};
 use crate::seccomp::notif::{
@@ -1427,12 +1425,8 @@ pub(crate) async fn handle_cow_readlink(
     }
 
     let target = match cow.handle_readlink(&path) {
-        ReadlinkOutcome::Target(t) => t,
-        // An existing non-symlink must report the kernel's EINVAL: a
-        // realpath(3) component walk treats ENOENT as "this path does not
-        // exist" and fails the whole canonicalization.
-        ReadlinkOutcome::NotSymlink => return NotifAction::Errno(libc::EINVAL),
-        ReadlinkOutcome::NotFound => return NotifAction::Errno(libc::ENOENT),
+        Ok(t) => t,
+        Err(e) => return NotifAction::Errno(e),
     };
     drop(st);
 

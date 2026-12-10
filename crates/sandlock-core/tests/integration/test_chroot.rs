@@ -1295,6 +1295,43 @@ async fn test_chroot_cow_read_deleted_file_is_enoent() {
     cleanup_rootfs(&rootfs);
 }
 
+/// The chroot readlink site consults the COW branch without waiting for a
+/// staged write, so a lower regular file under the workdir must already
+/// read as EINVAL before the sandbox has changed anything.
+#[tokio::test]
+#[cfg(feature = "cow")]
+async fn test_chroot_cow_readlink_of_a_non_symlink_is_einval_before_any_write() {
+    let rootfs = build_test_rootfs("cow-readlink-non-symlink");
+    let tmp_dir = rootfs.join("tmp");
+    fs::write(tmp_dir.join("lower.txt"), "lower").unwrap();
+
+    let mut policy = Sandbox::builder()
+        .chroot(&rootfs)
+        .fs_read("/usr")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read("/dev")
+        .fs_read("/tmp")
+        .workdir(&tmp_dir)
+        .on_exit(BranchAction::Abort)
+        .build()
+        .unwrap();
+
+    let result = policy
+        .run(&["rootfs-helper", "readlink", "/tmp/lower.txt"])
+        .await
+        .unwrap();
+    let stderr = result.stderr_str().unwrap_or("");
+    assert!(
+        stderr.contains("Invalid argument"),
+        "readlink of a lower non-symlink should be EINVAL without a staged write, stderr: {}",
+        stderr
+    );
+
+    cleanup_rootfs(&rootfs);
+}
+
 /// readlink /proc/self/root returns /
 #[tokio::test]
 async fn test_chroot_proc_self_root() {

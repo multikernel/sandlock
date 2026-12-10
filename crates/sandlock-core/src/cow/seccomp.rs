@@ -47,22 +47,6 @@ pub(crate) fn branch_errno(e: BranchError) -> i32 {
     }
 }
 
-/// Result of a COW readlink lookup. The kernel answers a named readlink of
-/// an existing non-symlink with `EINVAL` and a missing or whiteouted path
-/// with `ENOENT`; callers must keep the two apart or `realpath(3)`-style
-/// component walks in the child treat existing directories and files as
-/// absent (issue #279's COW-side sibling).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReadlinkOutcome {
-    /// The final component is a symlink; carries its target.
-    Target(String),
-    /// The entry exists in a layer but is not a symlink: the child must see
-    /// the kernel's `EINVAL`, never `ENOENT`.
-    NotSymlink,
-    /// The path is whiteouted or absent from every layer: `ENOENT`.
-    NotFound,
-}
-
 /// Plan for a COW copy — returned by `prepare_copy()` to separate metadata
 /// updates (under lock) from potentially expensive file I/O (outside lock).
 #[derive(Debug)]
@@ -2071,13 +2055,16 @@ impl SeccompCowBranch {
         Ok(ok)
     }
 
-    /// Handle readlink.
-    pub fn handle_readlink(&self, path: &str) -> ReadlinkOutcome {
+    /// Handle readlink: the symlink's target, or the errno the child must
+    /// see. `EINVAL` is an entry that exists but is not a symlink (the
+    /// kernel's answer to a named readlink of one), `ENOENT` a path that is
+    /// whiteouted or absent from every layer.
+    pub fn handle_readlink(&self, path: &str) -> Result<String, i32> {
         let Some(rel) = self.safe_rel(path) else {
-            return ReadlinkOutcome::NotFound;
+            return Err(libc::ENOENT);
         };
         if self.is_deleted(&rel) {
-            return ReadlinkOutcome::NotFound;
+            return Err(libc::ENOENT);
         }
         // Read the link confined to each layer root so a symlinked parent
         // component cannot escape the tree (issue #112). A covered path only
@@ -2088,24 +2075,21 @@ impl SeccompCowBranch {
         } else {
             &[&self.upper, &self.workdir]
         };
-        let mut saw_entry = false;
         for root in roots {
             match crate::sys::fs::readlink_in_root(root, &rel) {
                 Ok(target) => {
-                    return ReadlinkOutcome::Target(String::from_utf8_lossy(&target).into_owned())
+                    return Ok(String::from_utf8_lossy(&target).into_owned());
                 }
-                // `readlink_in_root` reports `EINVAL` for an entry that
-                // exists but is not a symlink; any other errno (ENOENT,
-                // EACCES, ...) means this layer has nothing to say here.
-                Err(libc::EINVAL) => saw_entry = true,
-                Err(_) => {}
+                // Only a layer that does not hold the path defers to the
+                // next one. An entry that exists but is not a symlink ends
+                // the lookup here, or a symlink with the same name in a
+                // lower layer would answer for it, and so does any other
+                // kernel error (ENOTDIR, ELOOP, ...).
+                Err(libc::ENOENT) => {}
+                Err(e) => return Err(e),
             }
         }
-        if saw_entry {
-            ReadlinkOutcome::NotSymlink
-        } else {
-            ReadlinkOutcome::NotFound
-        }
+        Err(libc::ENOENT)
     }
 
     /// List all filesystem changes in the COW layer: the upper against what
@@ -4029,8 +4013,8 @@ mod tests {
     /// The kernel answers a named readlink of an existing non-symlink with
     /// EINVAL and of a missing or whiteouted path with ENOENT. Collapsing
     /// the two (the pre-fix `Option<String>`) made realpath(3)-style walks
-    /// treat branch-owned directories and files as absent, so the outcome
-    /// must keep them apart.
+    /// treat branch-owned directories and files as absent, so the errno must
+    /// keep them apart.
     #[test]
     fn handle_readlink_keeps_non_symlinks_apart_from_missing_paths() {
         let (workdir, storage) = setup_workdir();
@@ -4040,15 +4024,15 @@ mod tests {
         // directory all exist: not symlinks, but emphatically not absent.
         assert_eq!(
             branch.handle_readlink(branch.workdir_str()),
-            ReadlinkOutcome::NotSymlink
+            Err(libc::EINVAL)
         );
         assert_eq!(
             branch.handle_readlink(&abs(&branch, "existing.txt")),
-            ReadlinkOutcome::NotSymlink
+            Err(libc::EINVAL)
         );
         assert_eq!(
             branch.handle_readlink(&abs(&branch, "subdir")),
-            ReadlinkOutcome::NotSymlink
+            Err(libc::EINVAL)
         );
 
         // A staged regular file and a staged directory in the upper.
@@ -4056,11 +4040,11 @@ mod tests {
         fs::create_dir(branch.upper_dir().join("staged-dir")).unwrap();
         assert_eq!(
             branch.handle_readlink(&abs(&branch, "staged.txt")),
-            ReadlinkOutcome::NotSymlink
+            Err(libc::EINVAL)
         );
         assert_eq!(
             branch.handle_readlink(&abs(&branch, "staged-dir")),
-            ReadlinkOutcome::NotSymlink
+            Err(libc::EINVAL)
         );
 
         // A staged symlink still reads back its target.
@@ -4069,28 +4053,72 @@ mod tests {
             .unwrap();
         assert_eq!(
             branch.handle_readlink(&abs(&branch, "lnk")),
-            ReadlinkOutcome::Target("target".to_owned())
+            Ok("target".to_owned())
         );
 
-        // A path no layer holds is NotFound.
+        // A path no layer holds is ENOENT.
         assert_eq!(
             branch.handle_readlink(&abs(&branch, "missing")),
-            ReadlinkOutcome::NotFound
+            Err(libc::ENOENT)
         );
 
-        // A whiteouted lower entry stays NotFound, and a deleted-then-
-        // recreated regular file goes back to NotSymlink.
+        // A whiteouted lower entry stays ENOENT, and a deleted-then-
+        // recreated regular file goes back to EINVAL.
         branch
             .handle_unlink(&abs(&branch, "existing.txt"), false)
             .unwrap();
         assert_eq!(
             branch.handle_readlink(&abs(&branch, "existing.txt")),
-            ReadlinkOutcome::NotFound
+            Err(libc::ENOENT)
         );
         fs::write(branch.upper_dir().join("existing.txt"), "again").unwrap();
         assert_eq!(
             branch.handle_readlink(&abs(&branch, "existing.txt")),
-            ReadlinkOutcome::NotSymlink
+            Err(libc::EINVAL)
+        );
+    }
+
+    /// An upper entry that is not a symlink shadows a lower symlink of the
+    /// same name: the lookup must stop at the upper answer instead of
+    /// reading through to the lower link's target. Other kernel errors
+    /// (ENOTDIR for a regular file used as a path component) reach the child
+    /// as they are rather than as ENOENT.
+    #[test]
+    fn handle_readlink_stops_at_an_upper_non_symlink_and_keeps_errnos() {
+        let (workdir, storage) = setup_workdir();
+        let branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+
+        // `existing.txt` is a lower regular file: a path through it is
+        // ENOTDIR, which must not be flattened to ENOENT.
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "existing.txt/x")),
+            Err(libc::ENOTDIR)
+        );
+
+        // A lower symlink replaced in upper by a regular file is the
+        // regular file, not the lower link.
+        std::os::unix::fs::symlink("lower-target", workdir.path().join("shadowed")).unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "shadowed")),
+            Ok("lower-target".to_owned())
+        );
+        fs::write(branch.upper_dir().join("shadowed"), "replacement").unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "shadowed")),
+            Err(libc::EINVAL)
+        );
+
+        // The mirror image: a lower regular file replaced in upper by a
+        // symlink reads as that symlink.
+        fs::write(workdir.path().join("lnk"), "lower").unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "lnk")),
+            Err(libc::EINVAL)
+        );
+        std::os::unix::fs::symlink("upper-target", branch.upper_dir().join("lnk")).unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "lnk")),
+            Ok("upper-target".to_owned())
         );
     }
 

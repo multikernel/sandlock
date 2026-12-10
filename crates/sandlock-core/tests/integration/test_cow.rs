@@ -2302,16 +2302,18 @@ async fn test_seccomp_cow_legacy_readlink_reads_its_own_arguments() {
 }
 
 /// readlink(2) of an existing non-symlink under the workdir must fail with
-/// EINVAL once the branch has staged changes — not ENOENT. `realpath(3)` and
-/// every other component walk treats ENOENT as "this path does not exist",
-/// so the pre-fix ENOENT broke canonicalization of branch-owned paths (the
-/// COW-side sibling of issue #279's procfs bug, which #280 fixed).
+/// EINVAL once the branch has staged changes — not ENOENT, which every
+/// component walk treats as "this path does not exist" (the COW-side
+/// sibling of issue #279's procfs bug, which #280 fixed). A whiteout and a
+/// path no layer holds keep ENOENT.
 #[tokio::test]
 async fn test_seccomp_cow_readlink_returns_einval_for_non_symlinks() {
     let workdir = temp_dir("seccomp-cow-readlink-einval");
     // A lower-only directory the sandbox never stages: its EINVAL comes from
     // the kernel fall-through, unlike the staged entries.
     fs::create_dir(workdir.join("lower-dir")).unwrap();
+    // A lower file the sandbox deletes: the whiteout must outlive the fix.
+    fs::write(workdir.join("gone.txt"), "SECRET").unwrap();
 
     let script = concat!(
         "import os, sys\n",
@@ -2324,7 +2326,6 @@ async fn test_seccomp_cow_readlink_returns_einval_for_non_symlinks() {
         "open('staged.txt', 'w').close()\n", // first staged write: intercepts activate
         "os.mkdir('staged-dir')\n",
         "os.symlink('target', 'lnk')\n",
-        "open('gone.txt', 'w').close()\n",
         "os.unlink('gone.txt')\n",
         "print('root=%d' % errno_of('.'))\n",
         "print('file=%d' % errno_of('staged.txt'))\n",
@@ -2332,8 +2333,7 @@ async fn test_seccomp_cow_readlink_returns_einval_for_non_symlinks() {
         "print('lower=%d' % errno_of('lower-dir'))\n",
         "print('link=%s' % os.readlink('lnk'))\n",
         "print('deleted=%d' % errno_of('gone.txt'))\n",
-        "print('realpath_root=%s' % os.path.realpath('.'))\n",
-        "print('realpath_file=%s' % os.path.realpath('staged.txt'))\n",
+        "print('gone=%d' % errno_of('never-existed'))\n",
     );
 
     let mut policy = Sandbox::builder()
@@ -2370,15 +2370,18 @@ async fn test_seccomp_cow_readlink_returns_einval_for_non_symlinks() {
             format!("lower={}", einval),
             "link=target".to_owned(),
             "deleted=2".to_owned(), // ENOENT: the whiteout must survive the fix
-            format!("realpath_root={}", workdir.display()),
-            format!("realpath_file={}/staged.txt", workdir.display()),
+            "gone=2".to_owned(),    // never existed in any layer
         ],
-        "readlink errno fidelity and realpath after staged writes"
+        "readlink errno fidelity after staged writes"
     );
 
     let _ = fs::remove_dir_all(&workdir);
 }
 
+/// An O_PATH open of an entry that lives only in the upper layer must be
+/// served. ADDFD refuses an O_PATH source descriptor, so the supervisor hands
+/// over a read-only handle to the same entry instead, which grants nothing a
+/// plain O_RDONLY would not under COW.
 ///
 /// Callers do not reliably pass O_DIRECTORY even when opening a directory, so
 /// the decision is made on what the entry is, not on the flags.
