@@ -5,7 +5,8 @@
 //! Works on any Linux 5.9+ kernel with seccomp user notification.
 
 use crate::result::{Entry, EntryKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -29,6 +30,40 @@ const WRITE_FLAGS: u64 = O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND;
 /// Parent of a relative path, or None if it has no parent component.
 fn parent_rel(rel: &str) -> Option<&str> {
     rel.trim_end_matches('/').rfind('/').map(|i| &rel[..i])
+}
+
+/// Where a lookup in the merged view ends, from [`SeccompCowBranch::walk`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Walk {
+    /// The path reached, with every symlink on the way resolved.
+    pub path: String,
+    /// Whether the walk passed a whiteout or an entry only the upper holds.
+    pub merged: bool,
+    /// The type of the entry reached (`None` when it is missing), or the
+    /// errno the lookup failed with.
+    pub result: Result<Option<libc::mode_t>, i32>,
+}
+
+/// What [`SeccompCowBranch::lookup`] found for one name of a walk.
+struct Lookup {
+    kind: Result<libc::mode_t, i32>,
+    /// The upper holds the entry, so it serves it.
+    upper: bool,
+    /// The kernel, resolving the workdir, cannot see this entry as it is.
+    merged: bool,
+}
+
+/// What a read-only syscall needs from the branch, from
+/// [`SeccompCowBranch::read_gate`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadGate {
+    /// The kernel's lookup in the workdir gives the merged view's answer.
+    Continue,
+    /// The lookup fails in the merged view with this errno.
+    Errno(i32),
+    /// Answer from the merged view at `path`; `through` when the kernel could
+    /// not reach it from the original path at all.
+    Serve { path: String, through: bool },
 }
 
 /// Errno for a branch failure, for handlers that answer the child directly
@@ -1099,8 +1134,9 @@ impl SeccompCowBranch {
     /// read must be redirected there, never fall through to the lower file.
     pub fn needs_read_intercept(&self, path: &str) -> bool {
         if let Some(rel) = self.safe_rel(path) {
-            let upper_entry = self.upper.join(&rel);
-            self.deleted.covers(&rel) || upper_entry.exists() || upper_entry.is_symlink()
+            // One lstat: it succeeds exactly when `exists()` or
+            // `is_symlink()` would, a dangling link included.
+            self.deleted.covers(&rel) || self.upper.join(&rel).symlink_metadata().is_ok()
         } else {
             false
         }
@@ -1113,6 +1149,199 @@ impl SeccompCowBranch {
         match self.safe_rel(path) {
             Some(rel) => self.needs_read_intercept(path) || self.deleted.has_deleted_under(&rel),
             None => false,
+        }
+    }
+
+    /// Resolve `path` in the merged view the way the kernel's lookup would,
+    /// one component at a time: a whiteout hides the lower entry, the upper
+    /// entry wins over the lower one, and a symlink is followed wherever the
+    /// merged view holds it, through every ancestor and through the last
+    /// component when `follow`. `None` when the walk leaves the workdir, which
+    /// the branch has no view of.
+    pub fn walk(&self, path: &str, follow: bool) -> Option<Walk> {
+        let rel = self.safe_rel(path)?;
+        let mut todo: VecDeque<OsString> =
+            Path::new(&rel).iter().map(OsStr::to_os_string).collect();
+        let mut at = PathBuf::new();
+        // Whether the upper may hold entries under `at`. It cannot once the
+        // walk is inside a directory the upper lacks, and then only the
+        // workdir is asked, so an unchanged subtree costs one stat a name.
+        let mut upper_live = true;
+        let mut merged = false;
+        let mut links = 0;
+        let end = |at: &Path, merged, result| {
+            Some(Walk {
+                path: self.workdir.join(at).to_string_lossy().into_owned(),
+                merged,
+                result,
+            })
+        };
+        while let Some(name) = todo.pop_front() {
+            if name == "." {
+                continue;
+            }
+            if name == ".." {
+                if !at.pop() {
+                    return None;
+                }
+                upper_live = true;
+                continue;
+            }
+            let next = at.join(&name);
+            let rel = next.to_string_lossy();
+            let last = todo.is_empty();
+            let step = self.lookup(&rel, upper_live);
+            merged |= step.merged;
+            let kind = match step.kind {
+                Ok(kind) => kind,
+                Err(libc::ENOENT) if last => return end(&next, merged, Ok(None)),
+                Err(errno) => return end(&next, merged, Err(errno)),
+            };
+            if kind == libc::S_IFLNK && (!last || follow) {
+                // The kernel's limit on links followed in one lookup.
+                links += 1;
+                if links > 40 {
+                    return end(&next, merged, Err(libc::ELOOP));
+                }
+                let root = if step.upper {
+                    &self.upper
+                } else {
+                    &self.workdir
+                };
+                if self.expand_link(root, &rel, &mut todo)? {
+                    at = PathBuf::new();
+                    upper_live = true;
+                }
+                continue;
+            }
+            if !last && kind != libc::S_IFDIR {
+                return end(&next, merged, Err(libc::ENOTDIR));
+            }
+            at = next;
+            upper_live = step.upper;
+            if last {
+                return end(&at, merged, Ok(Some(kind)));
+            }
+            if !upper_live {
+                if let Some((rel, result)) = self.lower_rest(&at, &todo, follow) {
+                    return end(&rel, merged, result);
+                }
+            }
+        }
+        end(&at, merged, Ok(Some(libc::S_IFDIR)))
+    }
+
+    /// One name of a walk in the merged view, stat'ing each layer at most
+    /// once. The workdir is only asked about an upper entry to learn whether
+    /// the kernel, which resolves the workdir, can see it too.
+    fn lookup(&self, rel: &str, upper_live: bool) -> Lookup {
+        let covered = self.deleted.covers(rel);
+        let upper = match upper_live {
+            true => crate::sys::fs::statat_in_root(&self.upper, rel, false).ok(),
+            false => None,
+        };
+        match upper {
+            Some(st) => Lookup {
+                kind: Ok(st.st_mode & libc::S_IFMT),
+                upper: true,
+                merged: covered || !self.workdir_has(rel),
+            },
+            None if covered => Lookup {
+                kind: Err(libc::ENOENT),
+                upper: false,
+                merged: true,
+            },
+            None => Lookup {
+                kind: crate::sys::fs::statat_in_root(&self.workdir, rel, false)
+                    .map(|st| st.st_mode & libc::S_IFMT),
+                upper: false,
+                merged: false,
+            },
+        }
+    }
+
+    /// The rest of a walk that has entered a directory the upper lacks, in
+    /// one lookup: with no whiteout under it and no link or `..` on the way,
+    /// the merged view there is the workdir's. `None` when that does not hold
+    /// or the lookup cannot place a miss, and the walk goes on name by name.
+    fn lower_rest(
+        &self,
+        at: &Path,
+        todo: &VecDeque<OsString>,
+        follow: bool,
+    ) -> Option<(PathBuf, Result<Option<libc::mode_t>, i32>)> {
+        if todo.iter().any(|name| name == "..")
+            || self.deleted.has_deleted_under(&at.to_string_lossy())
+        {
+            return None;
+        }
+        let rel: PathBuf = at
+            .iter()
+            .chain(todo.iter().map(OsString::as_os_str))
+            .filter(|n| *n != ".")
+            .collect();
+        match crate::sys::fs::lstat_plain_in_root(&self.workdir, &rel.to_string_lossy()) {
+            Ok(st) => match st.st_mode & libc::S_IFMT {
+                libc::S_IFLNK if follow => None,
+                kind => Some((rel, Ok(Some(kind)))),
+            },
+            // Only the last name can be missing for the walk to answer "absent";
+            // a missing ancestor is an error, so place the miss first.
+            Err(libc::ENOENT) => {
+                let parent = rel.parent().unwrap_or(Path::new(""));
+                match crate::sys::fs::lstat_plain_in_root(&self.workdir, &parent.to_string_lossy())
+                {
+                    Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => Some((rel, Ok(None))),
+                    _ => None,
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Put the target of the link at `rel` in `root` in front of the walk's
+    /// remaining names. `Some(true)` when the target is absolute and the walk
+    /// starts again at the workdir; `None` when the link cannot be read or
+    /// points outside the workdir.
+    fn expand_link(&self, root: &Path, rel: &str, todo: &mut VecDeque<OsString>) -> Option<bool> {
+        let target = crate::sys::fs::readlink_in_root(root, rel).ok()?;
+        let target = PathBuf::from(OsString::from_vec(target));
+        let absolute = target.is_absolute();
+        let parts = match absolute {
+            true => PathBuf::from(self.safe_rel(&target.to_string_lossy())?),
+            false => target,
+        };
+        for part in parts.iter().rev() {
+            todo.push_front(part.to_os_string());
+        }
+        Some(absolute)
+    }
+
+    /// What a syscall that only reads `path` needs from the branch. The kernel
+    /// resolves the pristine workdir, so a path whose walk passes an entry it
+    /// cannot see is answered here, at the merged view's path, and so is a
+    /// path whose last entry the branch changed (issue #376).
+    pub fn read_gate(&self, path: &str, follow: bool) -> ReadGate {
+        if !self.has_changes || !self.matches(path) {
+            return ReadGate::Continue;
+        }
+        match self.walk(path, follow) {
+            Some(Walk {
+                merged: true,
+                result: Err(errno),
+                ..
+            }) => ReadGate::Errno(errno),
+            Some(Walk {
+                merged: true, path, ..
+            }) => ReadGate::Serve {
+                path,
+                through: true,
+            },
+            _ if self.needs_read_intercept(path) => ReadGate::Serve {
+                path: path.to_owned(),
+                through: false,
+            },
+            _ => ReadGate::Continue,
         }
     }
 
@@ -1129,6 +1358,11 @@ impl SeccompCowBranch {
     /// Confined lstat: does the upper hold an entry (any type) at `rel`?
     fn upper_has(&self, rel: &str) -> bool {
         crate::sys::fs::statat_in_root(&self.upper, rel, false).is_ok()
+    }
+
+    /// Confined lstat: does the workdir hold an entry (any type) at `rel`?
+    fn workdir_has(&self, rel: &str) -> bool {
+        crate::sys::fs::statat_in_root(&self.workdir, rel, false).is_ok()
     }
 
     /// The branch owns filesystem data: regular files, directories, and
@@ -3994,6 +4228,196 @@ mod tests {
         assert!(!branch.needs_read_intercept(&lnk));
         branch.handle_symlink("missing-target", &lnk).unwrap();
         assert!(branch.needs_read_intercept(&lnk));
+    }
+
+    /// Staged entries for the walk tests: a file, a directory only the upper
+    /// holds, links to each and to lower entries, a loop, links with absolute
+    /// targets in both layers, and lower links that climb back to the upper.
+    fn walk_branch() -> (tempfile::TempDir, tempfile::TempDir, SeccompCowBranch) {
+        let (workdir, storage) = setup_workdir();
+        let wd = workdir.path().to_path_buf();
+        std::os::unix::fs::symlink(wd.join("subdir"), wd.join("abs-lower")).unwrap();
+        std::os::unix::fs::symlink("existing.txt", wd.join("lower-link")).unwrap();
+        std::os::unix::fs::symlink("../staged-dir", wd.join("subdir/up")).unwrap();
+        std::os::unix::fs::symlink(wd.join("staged-dir"), wd.join("subdir/abs-up")).unwrap();
+        let mut branch = SeccompCowBranch::create(&wd, Some(storage.path()), 0).unwrap();
+        let upper = branch.upper_dir().to_path_buf();
+        fs::write(upper.join("staged.txt"), "data").unwrap();
+        fs::create_dir(upper.join("staged-dir")).unwrap();
+        fs::write(upper.join("staged-dir/in.txt"), "in").unwrap();
+        for (target, link) in [
+            ("staged.txt", "to-file"),
+            ("subdir/nested.txt", "to-lower-file"),
+            ("staged-dir", "to-dir"),
+            ("subdir", "to-lower-dir"),
+            ("loop2", "loop1"),
+            ("loop1", "loop2"),
+        ] {
+            branch.handle_symlink(target, &abs(&branch, link)).unwrap();
+        }
+        // handle_symlink refuses absolute targets; a rename can still stage one.
+        std::os::unix::fs::symlink(wd.join("staged-dir"), upper.join("abs-staged")).unwrap();
+        std::os::unix::fs::symlink("/etc", upper.join("outside")).unwrap();
+        (workdir, storage, branch)
+    }
+
+    /// The walk resolves each component where the merged view has it and
+    /// follows links there, wherever their targets live (issue #376).
+    #[test]
+    fn walk_follows_links_through_the_merged_view() {
+        let (_w, _s, branch) = walk_branch();
+        let walk = |rel: &str, follow: bool| branch.walk(&abs(&branch, rel), follow);
+        let ends = |rel: &str, at: &str, merged: bool, kind: Option<libc::mode_t>| {
+            assert_eq!(
+                walk(rel, true),
+                Some(Walk {
+                    path: abs(&branch, at),
+                    merged,
+                    result: Ok(kind),
+                }),
+                "{rel}"
+            );
+        };
+        let fails = |rel: &str, errno: i32, merged: bool| {
+            let walk = walk(rel, true).unwrap();
+            assert_eq!((walk.result, walk.merged), (Err(errno), merged), "{rel}");
+        };
+
+        fails("staged.txt/x", libc::ENOTDIR, true);
+        fails("to-file/x", libc::ENOTDIR, true);
+        fails("to-lower-file/x", libc::ENOTDIR, true);
+        fails("loop1/x", libc::ELOOP, true);
+        ends(
+            "to-dir/in.txt",
+            "staged-dir/in.txt",
+            true,
+            Some(libc::S_IFREG),
+        );
+        ends(
+            "to-lower-dir/nested.txt",
+            "subdir/nested.txt",
+            true,
+            Some(libc::S_IFREG),
+        );
+        ends(
+            "abs-staged/in.txt",
+            "staged-dir/in.txt",
+            true,
+            Some(libc::S_IFREG),
+        );
+        ends("to-file", "staged.txt", true, Some(libc::S_IFREG));
+        // Out of a directory only the workdir has, back to a staged one.
+        for rel in [
+            "subdir/up/in.txt",
+            "subdir/abs-up/in.txt",
+            "subdir/../staged-dir/in.txt",
+        ] {
+            ends(rel, "staged-dir/in.txt", true, Some(libc::S_IFREG));
+        }
+
+        // What the workdir shows the same way stays the kernel's.
+        ends(
+            "abs-lower/nested.txt",
+            "subdir/nested.txt",
+            false,
+            Some(libc::S_IFREG),
+        );
+        ends(
+            "subdir/nested.txt",
+            "subdir/nested.txt",
+            false,
+            Some(libc::S_IFREG),
+        );
+        ends("missing", "missing", false, None);
+        fails("existing.txt/x", libc::ENOTDIR, false);
+        fails("missing/x", libc::ENOENT, false);
+
+        // Not following the last link, and leaving the workdir.
+        assert_eq!(
+            walk("to-file", false).unwrap().result,
+            Ok(Some(libc::S_IFLNK))
+        );
+        assert_eq!(walk("outside/passwd", true), None);
+        assert_eq!(walk("subdir/../../x", true), None);
+    }
+
+    /// Inside a directory only the workdir has, the rest of the walk is one
+    /// lookup, unless a whiteout lies below, a `..` climbs out, or a miss has
+    /// to be placed; then it goes name by name.
+    #[test]
+    fn walk_takes_the_rest_in_one_lookup_where_the_workdir_is_the_view() {
+        let (_w, _s, mut branch) = walk_branch();
+        let walk = |branch: &SeccompCowBranch, rel: &str| {
+            let walk = branch.walk(&abs(branch, rel), true).unwrap();
+            (walk.result, walk.merged)
+        };
+
+        assert_eq!(
+            walk(&branch, "subdir/nested.txt"),
+            (Ok(Some(libc::S_IFREG)), false)
+        );
+        assert_eq!(walk(&branch, "subdir/gone"), (Ok(None), false));
+        assert_eq!(walk(&branch, "subdir/gone/x"), (Err(libc::ENOENT), false));
+        assert_eq!(
+            walk(&branch, "subdir/nested.txt/x"),
+            (Err(libc::ENOTDIR), false)
+        );
+
+        branch
+            .handle_unlink(&abs(&branch, "existing.txt"), false)
+            .unwrap();
+        assert_eq!(walk(&branch, "subdir/../existing.txt"), (Ok(None), true));
+        branch
+            .handle_unlink(&abs(&branch, "subdir/nested.txt"), false)
+            .unwrap();
+        assert_eq!(walk(&branch, "subdir/nested.txt"), (Ok(None), true));
+    }
+
+    /// Reads go to the kernel only when its lookup in the workdir agrees with
+    /// the merged view; otherwise they get the walk's errno or are served at
+    /// the walk's path.
+    #[test]
+    fn read_gate_serves_what_the_kernel_cannot_reach() {
+        let (_w, _s, mut branch) = walk_branch();
+        let gate = |branch: &SeccompCowBranch, rel: &str| branch.read_gate(&abs(branch, rel), true);
+        let serve = |branch: &SeccompCowBranch, rel: &str, through| ReadGate::Serve {
+            path: abs(branch, rel),
+            through,
+        };
+
+        assert_eq!(gate(&branch, "subdir/nested.txt"), ReadGate::Continue);
+        assert_eq!(gate(&branch, "abs-lower/nested.txt"), ReadGate::Continue);
+        assert_eq!(gate(&branch, "missing/x"), ReadGate::Continue);
+        assert_eq!(
+            gate(&branch, "to-lower-file/x"),
+            ReadGate::Errno(libc::ENOTDIR)
+        );
+        assert_eq!(
+            gate(&branch, "to-lower-dir/nested.txt"),
+            serve(&branch, "subdir/nested.txt", true)
+        );
+
+        // A copied-up entry is the workdir's own: still served, as before.
+        branch.ensure_cow_copy("existing.txt").unwrap();
+        assert_eq!(
+            gate(&branch, "existing.txt"),
+            serve(&branch, "existing.txt", false)
+        );
+        branch.ensure_cow_copy("lower-link").unwrap();
+        assert_eq!(gate(&branch, "lower-link/x"), ReadGate::Continue);
+
+        // A whiteout hides the lower entry and everything under it.
+        branch
+            .handle_unlink(&abs(&branch, "subdir/nested.txt"), false)
+            .unwrap();
+        assert_eq!(
+            gate(&branch, "subdir/nested.txt"),
+            serve(&branch, "subdir/nested.txt", true)
+        );
+        assert_eq!(
+            gate(&branch, "subdir/nested.txt/x"),
+            ReadGate::Errno(libc::ENOENT)
+        );
     }
 
     /// A write elsewhere leaves a directory's listing to the kernel.
