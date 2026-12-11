@@ -281,6 +281,14 @@ fn parse_target(s: &str, label: &str, allow_hosts: bool) -> Result<NetTarget, Sa
             if let Ok(cidr) = IpCidr::parse(s) {
                 Ok(NetTarget::Cidr(cidr))
             } else if allow_hosts {
+                if s.chars()
+                    .any(|c| c.is_whitespace() || matches!(c, ':' | '[' | ']'))
+                {
+                    return Err(SandboxError::Invalid(format!(
+                        "{}: invalid hostname `{}`",
+                        label, s
+                    )));
+                }
                 Ok(NetTarget::Host(s.to_string()))
             } else {
                 Err(SandboxError::Invalid(format!(
@@ -1486,5 +1494,21 @@ mod tests {
             unique.len(),
             "duplicate hosts lines: {lines:?}"
         );
+    }
+
+    #[test]
+    fn parse_allow_rejects_invalid_hostname_characters() {
+        for bad in [
+            "example.com:80:443",
+            "foo:bar:80",
+            "bad host:80",
+            "bad host",
+            "example.com]:80",
+        ] {
+            assert!(
+                NetRule::parse_allow(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
     }
 }
