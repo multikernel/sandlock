@@ -93,12 +93,15 @@ impl HttpRule {
             .split_once(char::is_whitespace)
             .ok_or_else(|| SandboxError::Invalid(format!("invalid http rule: {}", s)))?;
         let rest = rest.trim();
-        if rest.is_empty() {
+        if rest.is_empty() || rest.chars().any(char::is_whitespace) {
             return Err(SandboxError::Invalid(format!("invalid http rule: {}", s)));
         }
 
         let (host, path) = if let Some(pos) = rest.find('/') {
             let (h, p) = rest.split_at(pos);
+            if h.is_empty() {
+                return Err(SandboxError::Invalid(format!("invalid http rule: {}", s)));
+            }
             // Normalize the rule path, but preserve trailing * for glob matching.
             let has_wildcard = p.ends_with('*');
             let mut normalized = normalize_path(p);
@@ -716,6 +719,13 @@ mod tests {
 
         let rule = HttpRule::parse("GET example.com/v1//models").unwrap();
         assert_eq!(rule.path, "/v1/models");
+    }
+
+    #[test]
+    fn parse_rejects_empty_host_and_extra_whitespace() {
+        assert!(HttpRule::parse("GET /v1/*").is_err());
+        assert!(HttpRule::parse("GET /").is_err());
+        assert!(HttpRule::parse("GET example.com /v1/*").is_err());
     }
 
     #[test]
