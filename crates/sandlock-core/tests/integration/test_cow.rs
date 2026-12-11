@@ -2301,6 +2301,83 @@ async fn test_seccomp_cow_legacy_readlink_reads_its_own_arguments() {
     let _ = fs::remove_dir_all(&workdir);
 }
 
+/// readlink(2) of an existing non-symlink under the workdir must fail with
+/// EINVAL once the branch has staged changes — not ENOENT, which every
+/// component walk treats as "this path does not exist" (the COW-side
+/// sibling of issue #279's procfs bug, which #280 fixed). A whiteout and a
+/// path no layer holds keep ENOENT.
+#[tokio::test]
+async fn test_seccomp_cow_readlink_returns_einval_for_non_symlinks() {
+    let workdir = temp_dir("seccomp-cow-readlink-einval");
+    // A lower-only directory the sandbox never stages: its EINVAL comes from
+    // the kernel fall-through, unlike the staged entries.
+    fs::create_dir(workdir.join("lower-dir")).unwrap();
+    // A lower file the sandbox deletes: the whiteout must outlive the fix.
+    fs::write(workdir.join("gone.txt"), "SECRET").unwrap();
+
+    let script = concat!(
+        "import os, sys\n",
+        "def errno_of(p):\n",
+        "    try:\n",
+        "        os.readlink(p)\n",
+        "        return 'success'\n",
+        "    except OSError as e:\n",
+        "        return e.errno\n",
+        "open('staged.txt', 'w').close()\n", // first staged write: intercepts activate
+        "os.mkdir('staged-dir')\n",
+        "os.symlink('target', 'lnk')\n",
+        "os.unlink('gone.txt')\n",
+        "print('root=%d' % errno_of('.'))\n",
+        "print('file=%d' % errno_of('staged.txt'))\n",
+        "print('dir=%d' % errno_of('staged-dir'))\n",
+        "print('lower=%d' % errno_of('lower-dir'))\n",
+        "print('link=%s' % os.readlink('lnk'))\n",
+        "print('deleted=%d' % errno_of('gone.txt'))\n",
+        "print('gone=%d' % errno_of('never-existed'))\n",
+    );
+
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read("/dev")
+        .fs_write(&workdir)
+        .fs_write("/tmp")
+        .workdir(&workdir)
+        .cwd(&workdir)
+        .on_exit(BranchAction::Abort)
+        .build()
+        .unwrap();
+
+    let result = policy.run(&["python3", "-c", script]).await.unwrap();
+    assert!(
+        result.success(),
+        "exit={:?}, stderr={}",
+        result.code(),
+        result.stderr_str().unwrap_or("")
+    );
+    let out = result.stdout_str().unwrap_or("");
+    let einval = "22";
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        vec![
+            format!("root={}", einval),
+            format!("file={}", einval),
+            format!("dir={}", einval),
+            format!("lower={}", einval),
+            "link=target".to_owned(),
+            "deleted=2".to_owned(), // ENOENT: the whiteout must survive the fix
+            "gone=2".to_owned(),    // never existed in any layer
+        ],
+        "readlink errno fidelity after staged writes"
+    );
+
+    let _ = fs::remove_dir_all(&workdir);
+}
+
 /// An O_PATH open of an entry that lives only in the upper layer must be
 /// served. ADDFD refuses an O_PATH source descriptor, so the supervisor hands
 /// over a read-only handle to the same entry instead, which grants nothing a

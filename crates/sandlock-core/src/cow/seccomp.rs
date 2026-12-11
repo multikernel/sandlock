@@ -2055,11 +2055,16 @@ impl SeccompCowBranch {
         Ok(ok)
     }
 
-    /// Handle readlink.
-    pub fn handle_readlink(&self, path: &str) -> Option<String> {
-        let rel = self.safe_rel(path)?;
+    /// Handle readlink: the symlink's target, or the errno the child must
+    /// see. `EINVAL` is an entry that exists but is not a symlink (the
+    /// kernel's answer to a named readlink of one), `ENOENT` a path that is
+    /// whiteouted or absent from every layer.
+    pub fn handle_readlink(&self, path: &str) -> Result<String, i32> {
+        let Some(rel) = self.safe_rel(path) else {
+            return Err(libc::ENOENT);
+        };
         if self.is_deleted(&rel) {
-            return None;
+            return Err(libc::ENOENT);
         }
         // Read the link confined to each layer root so a symlinked parent
         // component cannot escape the tree (issue #112). A covered path only
@@ -2071,11 +2076,20 @@ impl SeccompCowBranch {
             &[&self.upper, &self.workdir]
         };
         for root in roots {
-            if let Ok(target) = crate::sys::fs::readlink_in_root(root, &rel) {
-                return Some(String::from_utf8_lossy(&target).into_owned());
+            match crate::sys::fs::readlink_in_root(root, &rel) {
+                Ok(target) => {
+                    return Ok(String::from_utf8_lossy(&target).into_owned());
+                }
+                // Only a layer that does not hold the path defers to the
+                // next one. An entry that exists but is not a symlink ends
+                // the lookup here, or a symlink with the same name in a
+                // lower layer would answer for it, and so does any other
+                // kernel error (ENOTDIR, ELOOP, ...).
+                Err(libc::ENOENT) => {}
+                Err(e) => return Err(e),
             }
         }
-        None
+        Err(libc::ENOENT)
     }
 
     /// List all filesystem changes in the COW layer: the upper against what
@@ -3994,6 +4008,118 @@ mod tests {
         assert!(!branch.needs_read_intercept(&lnk));
         branch.handle_symlink("missing-target", &lnk).unwrap();
         assert!(branch.needs_read_intercept(&lnk));
+    }
+
+    /// The kernel answers a named readlink of an existing non-symlink with
+    /// EINVAL and of a missing or whiteouted path with ENOENT. Collapsing
+    /// the two (the pre-fix `Option<String>`) made realpath(3)-style walks
+    /// treat branch-owned directories and files as absent, so the errno must
+    /// keep them apart.
+    #[test]
+    fn handle_readlink_keeps_non_symlinks_apart_from_missing_paths() {
+        let (workdir, storage) = setup_workdir();
+        let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+
+        // The workdir root, a lower-only regular file and a lower-only
+        // directory all exist: not symlinks, but emphatically not absent.
+        assert_eq!(
+            branch.handle_readlink(branch.workdir_str()),
+            Err(libc::EINVAL)
+        );
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "existing.txt")),
+            Err(libc::EINVAL)
+        );
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "subdir")),
+            Err(libc::EINVAL)
+        );
+
+        // A staged regular file and a staged directory in the upper.
+        fs::write(branch.upper_dir().join("staged.txt"), "data").unwrap();
+        fs::create_dir(branch.upper_dir().join("staged-dir")).unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "staged.txt")),
+            Err(libc::EINVAL)
+        );
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "staged-dir")),
+            Err(libc::EINVAL)
+        );
+
+        // A staged symlink still reads back its target.
+        branch
+            .handle_symlink("target", &abs(&branch, "lnk"))
+            .unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "lnk")),
+            Ok("target".to_owned())
+        );
+
+        // A path no layer holds is ENOENT.
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "missing")),
+            Err(libc::ENOENT)
+        );
+
+        // A whiteouted lower entry stays ENOENT, and a deleted-then-
+        // recreated regular file goes back to EINVAL.
+        branch
+            .handle_unlink(&abs(&branch, "existing.txt"), false)
+            .unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "existing.txt")),
+            Err(libc::ENOENT)
+        );
+        fs::write(branch.upper_dir().join("existing.txt"), "again").unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "existing.txt")),
+            Err(libc::EINVAL)
+        );
+    }
+
+    /// An upper entry that is not a symlink shadows a lower symlink of the
+    /// same name: the lookup must stop at the upper answer instead of
+    /// reading through to the lower link's target. Other kernel errors
+    /// (ENOTDIR for a regular file used as a path component) reach the child
+    /// as they are rather than as ENOENT.
+    #[test]
+    fn handle_readlink_stops_at_an_upper_non_symlink_and_keeps_errnos() {
+        let (workdir, storage) = setup_workdir();
+        let branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
+
+        // `existing.txt` is a lower regular file: a path through it is
+        // ENOTDIR, which must not be flattened to ENOENT.
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "existing.txt/x")),
+            Err(libc::ENOTDIR)
+        );
+
+        // A lower symlink replaced in upper by a regular file is the
+        // regular file, not the lower link.
+        std::os::unix::fs::symlink("lower-target", workdir.path().join("shadowed")).unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "shadowed")),
+            Ok("lower-target".to_owned())
+        );
+        fs::write(branch.upper_dir().join("shadowed"), "replacement").unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "shadowed")),
+            Err(libc::EINVAL)
+        );
+
+        // The mirror image: a lower regular file replaced in upper by a
+        // symlink reads as that symlink.
+        fs::write(workdir.path().join("lnk"), "lower").unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "lnk")),
+            Err(libc::EINVAL)
+        );
+        std::os::unix::fs::symlink("upper-target", branch.upper_dir().join("lnk")).unwrap();
+        assert_eq!(
+            branch.handle_readlink(&abs(&branch, "lnk")),
+            Ok("upper-target".to_owned())
+        );
     }
 
     /// A write elsewhere leaves a directory's listing to the kernel.

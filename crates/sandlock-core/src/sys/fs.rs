@@ -228,7 +228,9 @@ pub(crate) fn utimensat_in_root(
 }
 
 /// Read a symlink's target confined within `root`. Returns the raw target
-/// bytes. `Err(EINVAL)` means the final component is not a symlink.
+/// bytes. `Err(EINVAL)` means the final component exists but is not a
+/// symlink; `Err(ENOENT)` means `root` does not hold the path, which for a
+/// layered caller only says that this layer has nothing to answer.
 pub(crate) fn readlink_in_root(root: &Path, path: &str) -> Result<Vec<u8>, i32> {
     // O_PATH|O_NOFOLLOW opens the link itself; readlinkat with an empty path
     // then reads its target. The parent walk is confined to root.
@@ -236,13 +238,31 @@ pub(crate) fn readlink_in_root(root: &Path, path: &str) -> Result<Vec<u8>, i32> 
     let mut buf = vec![0u8; 4096];
     let n =
         unsafe { libc::readlinkat(fd, EMPTY, buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    let err = last_errno(libc::EIO);
+    // An empty-path readlinkat answers ENOENT for any existing non-symlink
+    // (fs/stat.c prefers -ENOENT once name->name[0] == '\0'), while a named
+    // readlink of the same entry is EINVAL. Callers tell "exists but is not
+    // a symlink" from "absent" by that errno (issue #279), so fstat the
+    // pinned handle and translate.
+    let result = if n >= 0 {
+        buf.truncate(n as usize);
+        Ok(buf)
+    } else {
+        let err = last_errno(libc::EIO);
+        if err == libc::ENOENT {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let non_link = unsafe { libc::fstat(fd, &mut st) } == 0
+                && (st.st_mode & libc::S_IFMT) != libc::S_IFLNK;
+            if non_link {
+                Err(libc::EINVAL)
+            } else {
+                Err(err)
+            }
+        } else {
+            Err(err)
+        }
+    };
     unsafe { libc::close(fd) };
-    if n < 0 {
-        return Err(err);
-    }
-    buf.truncate(n as usize);
-    Ok(buf)
+    result
 }
 
 // ============================================================
