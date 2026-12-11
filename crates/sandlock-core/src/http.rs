@@ -170,29 +170,20 @@ pub fn normalize_path(path: &str) -> String {
 fn normalize_path_and_dir(path: &str) -> (String, bool) {
     // 1. Percent-decode
     let mut decoded = String::with_capacity(path.len());
-    let mut chars = path.bytes();
-    while let Some(b) = chars.next() {
-        if b == b'%' {
-            let hi = chars.next();
-            let lo = chars.next();
-            if let (Some(h), Some(l)) = (hi, lo) {
-                let hex = [h, l];
-                if let Ok(s) = std::str::from_utf8(&hex) {
-                    if let Ok(val) = u8::from_str_radix(s, 16) {
-                        decoded.push(val as char);
-                        continue;
-                    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(s, 16) {
+                    decoded.push(val as char);
+                    i += 3;
+                    continue;
                 }
-                // Malformed percent encoding: keep as-is.
-                decoded.push(b as char);
-                decoded.push(h as char);
-                decoded.push(l as char);
-            } else {
-                decoded.push(b as char);
             }
-        } else {
-            decoded.push(b as char);
         }
+        decoded.push(bytes[i] as char);
+        i += 1;
     }
 
     // 2. Split into segments, resolve . and .., skip empty segments (collapses //)
@@ -578,6 +569,14 @@ mod tests {
         // %2F = /, %61 = a
         assert_eq!(normalize_path("/foo%2Fbar"), "/foo/bar");
         assert_eq!(normalize_path("/%61dmin/settings"), "/admin/settings");
+    }
+
+    #[test]
+    fn normalize_path_truncated_and_preceded_percent() {
+        assert_eq!(normalize_path("/foo%a"), "/foo%a");
+        assert_eq!(normalize_path("/foo%"), "/foo%");
+        assert_eq!(normalize_path("/foo/%%2fbar"), "/foo/%/bar");
+        assert_eq!(normalize_path("/%%61dmin"), "/%admin");
     }
 
     #[test]
