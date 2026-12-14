@@ -51,6 +51,17 @@ impl PortMap {
 
     /// Record a port binding. If the port was remapped, records both directions.
     pub fn record_bind(&mut self, virtual_port: u16, real_port: u16) {
+        if let Some(prev_real) = self.virtual_to_real.remove(&virtual_port) {
+            if prev_real != real_port {
+                self.real_to_virtual.remove(&prev_real);
+                self.bound_ports.remove(&prev_real);
+            }
+        }
+        if let Some(prev_virtual) = self.real_to_virtual.remove(&real_port) {
+            if prev_virtual != virtual_port {
+                self.virtual_to_real.remove(&prev_virtual);
+            }
+        }
         self.bound_ports.insert(real_port);
         if virtual_port != real_port {
             self.virtual_to_real.insert(virtual_port, real_port);
@@ -414,6 +425,35 @@ mod tests {
         assert!(pm.bound_ports.contains(&9090));
         assert_eq!(pm.get_real(8080), Some(9090));
         assert_eq!(pm.get_virtual(9090), Some(8080));
+    }
+
+    #[test]
+    fn test_port_map_rebind_clears_stale_entries() {
+        use std::sync::{Arc, Mutex};
+
+        let reported = Arc::new(Mutex::new(HashMap::new()));
+        let reported_cb = Arc::clone(&reported);
+
+        let mut pm = PortMap::new();
+        pm.on_bind = Some(Box::new(move |m| {
+            *reported_cb.lock().unwrap() = m.clone();
+        }));
+
+        pm.record_bind(8080, 40001);
+        pm.record_bind(8080, 40002);
+        assert_eq!(pm.get_real(8080), Some(40002));
+        assert_eq!(pm.get_virtual(40002), Some(8080));
+        assert_eq!(pm.get_virtual(40001), None);
+        assert!(!pm.bound_ports.contains(&40001));
+        assert_eq!(reported.lock().unwrap().get(&8080), Some(&40002));
+
+        // Re-binding back to the virtual port itself must clear the old remap.
+        pm.record_bind(8080, 8080);
+        assert_eq!(pm.get_real(8080), None);
+        assert_eq!(pm.get_virtual(40002), None);
+        assert!(!pm.bound_ports.contains(&40002));
+        assert!(pm.bound_ports.contains(&8080));
+        assert_eq!(reported.lock().unwrap().get(&8080), Some(&8080));
     }
 
     #[test]
