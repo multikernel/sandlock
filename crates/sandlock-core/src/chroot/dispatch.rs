@@ -2188,8 +2188,8 @@ pub(crate) async fn handle_chroot_readlink(
             let host_str = host_path.to_string_lossy();
             if cow.matches(&host_str) {
                 let target = match cow.handle_readlink(&host_str) {
-                    Some(t) => t,
-                    None => return NotifAction::Errno(libc::ENOENT),
+                    Ok(t) => t,
+                    Err(e) => return NotifAction::Errno(e),
                 };
                 drop(cs);
                 return write_target(target.as_bytes());

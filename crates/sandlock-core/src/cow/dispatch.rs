@@ -1425,8 +1425,8 @@ pub(crate) async fn handle_cow_readlink(
     }
 
     let target = match cow.handle_readlink(&path) {
-        Some(t) => t,
-        None => return NotifAction::Errno(libc::ENOENT),
+        Ok(t) => t,
+        Err(e) => return NotifAction::Errno(e),
     };
     drop(st);
 
