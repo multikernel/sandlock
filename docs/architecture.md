@@ -67,7 +67,7 @@ The async notification supervisor (tokio) handles intercepted syscalls:
 | `unlinkat/mkdirat/renameat2` | COW write interception |
 | `execve/execveat` | policy_fn hold + vDSO re-patching |
 | `getrandom` | Deterministic PRNG injection |
-| `clock_nanosleep/timer_settime` | Timer adjustment for frozen time |
+| `clock_nanosleep/timer_settime` | Absolute deadline adjustment for a shifted or frozen wall clock |
 | `getdents64` | PID filtering, COW directory merging |
 | `getsockname` | Port remap translation |
 | `recvfrom/recvmsg` | Port remap translation of a datagram's source |

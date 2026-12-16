@@ -120,8 +120,12 @@ sandlock run --net-allow-bind 8080,9000-9005 -r /usr -r /lib -r /etc -- python3 
 sandlock run --clean-env --env CC=gcc \
   -r /usr -r /lib -w /tmp -- make
 
-# Deterministic execution (frozen time + seeded randomness)
-sandlock run --time-start "2000-01-01T00:00:00Z" --random-seed 42 -- ./build.sh
+# Deterministic execution (frozen wall clock + seeded randomness): every
+# clock read returns the same instant however long the build takes
+sandlock run --time-freeze "2000-01-01T00:00:00Z" --random-seed 42 -- ./build.sh
+
+# Shifted wall clock: starts at the instant, then runs at real speed
+sandlock run --time-start "2000-01-01T00:00:00Z" -- ./test-date-logic.sh
 
 # Port virtualization (multiple sandboxes can bind the same port)
 sandlock run --port-remap --net-allow-bind 6379 -r /usr -r /lib -r /etc -- redis-server --port 6379
