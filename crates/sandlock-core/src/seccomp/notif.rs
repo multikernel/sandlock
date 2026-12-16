@@ -562,6 +562,35 @@ fn is_denied_with_symlink_resolve(
     false
 }
 
+/// Whether a path argument reaches a denied path through the COW branch's
+/// merged view, which the host-side check in [`is_path_denied_for_notif`]
+/// cannot follow. See [`crate::cow::dispatch::merged_deny_targets`].
+#[cfg(feature = "cow")]
+async fn merged_path_denied(
+    ctx: &Arc<super::ctx::SupervisorCtx>,
+    notif: &SeccompNotif,
+    notif_fd: RawFd,
+) -> bool {
+    let targets =
+        crate::cow::dispatch::merged_deny_targets(notif, &ctx.cow, &ctx.processes, notif_fd).await;
+    if targets.is_empty() {
+        return false;
+    }
+    let pfs = ctx.policy_fn.lock().await;
+    targets
+        .iter()
+        .any(|path| is_denied_with_symlink_resolve(&pfs, path))
+}
+
+#[cfg(not(feature = "cow"))]
+async fn merged_path_denied(
+    _ctx: &Arc<super::ctx::SupervisorCtx>,
+    _notif: &SeccompNotif,
+    _notif_fd: RawFd,
+) -> bool {
+    false
+}
+
 /// `RESOLVE_NO_MAGICLINKS` — forbid `/proc` magic-link redirection during
 /// on-behalf resolution while still following ordinary symlinks the way the
 /// child's own open would.
@@ -3000,9 +3029,10 @@ async fn handle_notification(
         .then(|| OpenRequest::decode(&notif, fd, policy, &ctx.processes))
         .flatten()
         .map(Arc::new);
-    let denied = has_denied
-        && super::filter::fs_denied_path_syscalls().contains(&nr)
-        && is_path_denied_for_notif(&*ctx.policy_fn.lock().await, &notif, fd);
+    let gated = has_denied && super::filter::fs_denied_path_syscalls().contains(&nr);
+    let denied = gated
+        && (is_path_denied_for_notif(&*ctx.policy_fn.lock().await, &notif, fd)
+            || merged_path_denied(ctx, &notif, fd).await);
     // Dispatch runs first so /proc virtualization and the other handlers
     // still win for their paths.
     let mut chain = dispatch_table.chain(notif, fd, open.clone());
@@ -3072,6 +3102,24 @@ async fn decide(
         if resolves {
             let pfs = ctx.policy_fn.lock().await;
             action = on_behalf_open(&notif, open, ctx, &pfs, fd, has_denied).await;
+        }
+    }
+
+    // A handler that opened the file itself hands the child a descriptor the
+    // pre-check only judged by path; the descriptor's identity is what it
+    // actually got, as in the on-behalf open.
+    if has_denied && open.is_some() {
+        let src = match &action {
+            NotifAction::InjectFdSend { srcfd, .. }
+            | NotifAction::InjectFdSendTracked { srcfd, .. } => Some(srcfd.as_raw_fd()),
+            _ => None,
+        };
+        if let Some(src) = src {
+            if let Some(id) = super::state::file_id_of_fd(src) {
+                if ctx.policy_fn.lock().await.is_id_denied(&id) {
+                    action = NotifAction::Errno(libc::EACCES);
+                }
+            }
         }
     }
 

@@ -14,6 +14,8 @@ const SYS_OPENAT2: libc::c_long = crate::arch::SYS_OPENAT2 as libc::c_long;
 
 /// RESOLVE_IN_ROOT: treat the dirfd as the filesystem root for resolution.
 const RESOLVE_IN_ROOT: u64 = 0x10;
+/// RESOLVE_NO_SYMLINKS: fail with ELOOP at any symlink, the last one included.
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
 /// Kernel `struct open_how` for openat2().
 #[repr(C)]
@@ -147,6 +149,24 @@ fn opath_in_root(root: &Path, path: &str, follow: bool) -> Result<RawFd, i32> {
 /// always confined to `root`.
 pub(crate) fn statat_in_root(root: &Path, path: &str, follow: bool) -> Result<libc::stat, i32> {
     let fd = opath_in_root(root, path, follow)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(fd, EMPTY, &mut st, libc::AT_EMPTY_PATH) };
+    let err = last_errno(libc::EIO);
+    unsafe { libc::close(fd) };
+    if rc < 0 {
+        Err(err)
+    } else {
+        Ok(st)
+    }
+}
+
+/// `lstat` a path within `root` along plain names only: the kernel answers
+/// `ELOOP` at any symlink, so one lookup either finds the entry without a
+/// link on the way or tells the caller to look closer. The caller keeps `..`
+/// out, since `RESOLVE_IN_ROOT` clamps it at `root` instead of refusing it.
+pub(crate) fn lstat_plain_in_root(root: &Path, path: &str) -> Result<libc::stat, i32> {
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = openat2_in_root_with_resolve(root, path, flags, 0, RESOLVE_NO_SYMLINKS)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstatat(fd, EMPTY, &mut st, libc::AT_EMPTY_PATH) };
     let err = last_errno(libc::EIO);
