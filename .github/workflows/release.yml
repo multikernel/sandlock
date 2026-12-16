@@ -233,7 +233,7 @@ jobs:
           OMP_NUM_THREADS: '1'
           OPENBLAS_NUM_THREADS: '1'
         run: |
-          pip install 'torch>=2.2,<3' --index-url https://download.pytorch.org/whl/cpu
+          pip install 'torch>=2.2,<2.16' --index-url https://download.pytorch.org/whl/cpu
           pip install -e './guard[transformers]'
           pytest tests/test_guard_classifiers.py -v
 
