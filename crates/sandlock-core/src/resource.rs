@@ -991,6 +991,7 @@ mod tests {
             },
             notif_wait_killable: true,
             time_offset: 0,
+            virtual_clock: None,
             num_cpus: None,
             sysfs: Default::default(),
             chroot_root: None,

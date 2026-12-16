@@ -459,7 +459,7 @@ fn notify_syscalls(features: &SandboxFeatures, deny: &[u32]) -> Vec<u32> {
         nrs.extend(RANDOM_NOTIF_SYSCALLS);
     }
 
-    if features.time_start {
+    if features.virtual_time {
         nrs.extend(TIME_NOTIF_SYSCALLS);
     }
 

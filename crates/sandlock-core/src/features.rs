@@ -23,7 +23,7 @@ pub(crate) struct SandboxFeatures {
     /// caller can connect in its own name.
     pub(crate) landlock_unix_gate: bool,
     pub(crate) random_seed: bool,
-    pub(crate) time_start: bool,
+    pub(crate) virtual_time: bool,
     pub(crate) virtual_cpu_count: bool,
     pub(crate) virtual_hostname: bool,
     pub(crate) cow: bool,
@@ -72,7 +72,7 @@ impl SandboxFeatures {
             unix_fs_gate: sandbox.has_unix_fs_gate(),
             landlock_unix_gate: crate::landlock_policy::gates_named_unix(),
             random_seed: sandbox.random_seed.is_some(),
-            time_start: sandbox.time_start.is_some(),
+            virtual_time: sandbox.time_start.is_some() || sandbox.time_freeze.is_some(),
             virtual_cpu_count: sandbox.num_cpus.is_some(),
             virtual_hostname: sandbox_name.is_some(),
             cow: sandbox.workdir.is_some(),

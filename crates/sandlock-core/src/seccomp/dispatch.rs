@@ -440,10 +440,9 @@ pub(crate) fn build_dispatch_table(
     }
 
     // ------------------------------------------------------------------
-    // Timer adjustment (conditional on time_start)
+    // Timer adjustment (conditional on a virtual wall clock)
     // ------------------------------------------------------------------
-    if policy.features.time_start {
-        let time_offset = policy.time_offset;
+    if let Some(clock) = policy.virtual_clock {
         for &nr in &[
             libc::SYS_clock_nanosleep as i64,
             libc::SYS_timerfd_settime as i64,
@@ -452,7 +451,7 @@ pub(crate) fn build_dispatch_table(
             table.register(nr, move |cx: &HandlerCtx| {
                 let notif = cx.notif;
                 let notif_fd = cx.notif_fd;
-                async move { crate::time::handle_timer(&notif, time_offset, notif_fd) }
+                async move { crate::time::handle_timer(&notif, clock, notif_fd) }
             });
         }
     }
@@ -1308,6 +1307,7 @@ mod handler_tests {
                 max_processes: 0,
                 features: Default::default(),
                 time_offset: 0,
+                virtual_clock: None,
                 num_cpus: None,
                 sysfs: Default::default(),
                 notif_wait_killable: true,
