@@ -687,7 +687,7 @@ pub(crate) fn build_dispatch_table(
             table.register(nr, move |cx: &HandlerCtx| {
                 let notif = cx.notif;
                 let notif_fd = cx.notif_fd;
-                async move { crate::procfs::handle_sorted_getdents(&notif, notif_fd).await }
+                async move { crate::dirents::handle_sorted_getdents(&notif, notif_fd).await }
             });
         }
     }

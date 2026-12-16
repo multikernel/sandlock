@@ -34,8 +34,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::arch;
 use crate::cow::result::link_result;
 use crate::cow::seccomp::{branch_errno, CopyUp, CowCopyPlan, CowOpenPlan, SeccompCowBranch};
+use crate::dirents::{build_dirent64, DT_DIR, DT_LNK, DT_REG};
 use crate::error::BranchError;
-use crate::procfs::{build_dirent64, DT_DIR, DT_LNK, DT_REG};
 use crate::seccomp::notif::{
     decode_open_args, id_valid, read_child_mem, write_child_mem, write_child_mem_force, NotifAction,
 };

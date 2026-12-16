@@ -15,6 +15,7 @@ pub(crate) mod credential;
 #[cfg(not(feature = "http"))]
 #[path = "credential_disabled.rs"]
 pub(crate) mod credential;
+pub(crate) mod dirents;
 pub mod error;
 pub mod expand;
 pub(crate) mod features;
