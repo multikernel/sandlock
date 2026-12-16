@@ -684,15 +684,10 @@ pub(crate) fn build_dispatch_table(
             getdents_nrs.push(getdents);
         }
         for nr in getdents_nrs {
-            let __sup = Arc::clone(ctx);
             table.register(nr, move |cx: &HandlerCtx| {
                 let notif = cx.notif;
-                let sup = Arc::clone(&__sup);
                 let notif_fd = cx.notif_fd;
-                async move {
-                    let processes = Arc::clone(&sup.processes);
-                    crate::procfs::handle_sorted_getdents(&notif, &processes, notif_fd).await
-                }
+                async move { crate::procfs::handle_sorted_getdents(&notif, notif_fd).await }
             });
         }
     }

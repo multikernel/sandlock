@@ -473,9 +473,10 @@ class Sandbox:
     and page fault timing.  Applied via prctl(PR_SET_THP_DISABLE)."""
 
     deterministic_dirs: bool = False
-    """Sort directory entries lexicographically for deterministic readdir().
+    """Return directory entries in a fixed order for deterministic readdir().
     Ensures ls, glob, os.listdir etc. return the same order regardless of
-    filesystem internals."""
+    filesystem internals or creation order. The order is stable, not
+    alphabetical."""
 
     # GPU access
     gpu_devices: Sequence[int] | None = None

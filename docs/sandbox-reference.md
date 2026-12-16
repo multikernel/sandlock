@@ -240,7 +240,7 @@ Knobs that pin sources of non-determinism in the child process.
 | ----------------------- | --------------------- | --------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
 | `random_seed`           | `random_seed`         | `int \| None`         | `None`  | Seed for deterministic `getrandom()`. Identical seeds yield identical byte streams.                          |
 | `time_start`            | `time_start`          | `datetime \| str \| None`| `None` | Start time as an RFC 3339 string with an offset, or an aware `datetime`. Time advances at real speed from the given instant. |
-| `deterministic_dirs`    | `deterministic_dirs`  | `bool`                | `False` | Sort `readdir()` entries lexicographically so that `ls`, `glob`, and `os.listdir` return a stable order.     |
+| `deterministic_dirs`    | `deterministic_dirs`  | `bool`                | `False` | Return `readdir()` entries in a fixed order (stable across runs and hosts, not alphabetical) so that `ls -f`, `glob`, and `os.listdir` do not depend on filesystem internals. |
 | `no_randomize_memory`   | `no_randomize_memory` | `bool`                | `False` | Disable ASLR via `personality(ADDR_NO_RANDOMIZE)`.                                                           |
 
 ## `[program]`

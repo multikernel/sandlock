@@ -54,9 +54,8 @@ impl ResourceState {
 // ============================================================
 
 /// /proc virtualization runtime state. Per-notification process state
-/// lives in `ProcessIndex`; per-process getdents caches live in
-/// `PerProcessState::procfs_dir_cache`. This struct only holds truly
-/// global virtualization state.
+/// lives in `ProcessIndex`; this struct only holds truly global
+/// virtualization state.
 pub struct ProcfsState {
     pub created_at: std::time::Duration,
     /// Base address of the last vDSO we patched (0 = not yet patched).
@@ -152,9 +151,6 @@ pub struct PerProcessState {
     /// Entries are invalidated when the fd is reused for a different
     /// directory.
     pub cow_dir_cache: HashMap<u32, (String, Vec<Vec<u8>>)>,
-    /// Sorted dirent snapshots for deterministic_dirs, keyed by (child fd,
-    /// target path) and indexed by the child's own file position.
-    pub procfs_dir_cache: HashMap<(u32, String), Vec<Vec<u8>>>,
 }
 
 // ============================================================
