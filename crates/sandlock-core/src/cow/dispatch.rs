@@ -36,7 +36,7 @@ use crate::cow::result::link_result;
 use crate::cow::seccomp::{
     branch_errno, CopyUp, CowCopyPlan, CowOpenPlan, ReadGate, SeccompCowBranch,
 };
-use crate::dirents::{build_dirent64, DT_DIR, DT_LNK, DT_REG};
+use crate::dirents::{stat_dirent, Cursor};
 use crate::error::BranchError;
 use crate::seccomp::notif::{
     decode_open_args, id_valid, read_child_mem, write_child_mem, write_child_mem_force, NotifAction,
@@ -1566,13 +1566,11 @@ pub(crate) async fn handle_cow_readlink(
 pub(crate) async fn handle_cow_getdents(
     notif: &SeccompNotif,
     cow_state: &Arc<Mutex<CowState>>,
-    processes: &Arc<ProcessIndex>,
+    _processes: &Arc<ProcessIndex>,
     notif_fd: RawFd,
 ) -> NotifAction {
     let pid = notif.pid;
-    let child_fd = (notif.data.args[0] & 0xFFFFFFFF) as u32;
-    let buf_addr = notif.data.args[1];
-    let buf_size = (notif.data.args[2] & 0xFFFFFFFF) as usize;
+    let child_fd = (notif.data.args[0] & 0xFFFFFFFF) as i32;
 
     // Check if fd points to a COW-managed directory.
     let link_path = format!("/proc/{}/fd/{}", pid, child_fd);
@@ -1587,9 +1585,11 @@ pub(crate) async fn handle_cow_getdents(
         return NotifAction::Continue;
     }
 
-    // Compute rel_path under the global COW lock, but do not hold it
-    // across the per-process lock acquired below.
-    let (rel_path, needs_merge) = {
+    let Some(cursor) = Cursor::of(pid, child_fd) else {
+        return NotifAction::Continue;
+    };
+
+    let (names, upper_dir, lower_dir) = {
         let st = cow_state.lock().await;
         let cow = match st.branch.as_ref() {
             Some(c) => c,
@@ -1599,7 +1599,7 @@ pub(crate) async fn handle_cow_getdents(
             return NotifAction::Continue;
         }
         let target_path = Path::new(&target);
-        if cow.matches(&target) {
+        let (rel_path, needs_merge) = if cow.matches(&target) {
             let rel = cow.safe_rel(&target).unwrap_or_else(|| ".".to_string());
             (rel, cow.needs_dir_intercept(&target))
         } else if let Ok(rel) = target_path.strip_prefix(cow.upper_dir()) {
@@ -1612,114 +1612,28 @@ pub(crate) async fn handle_cow_getdents(
             (rel, true)
         } else {
             return NotifAction::Continue;
-        }
-    };
-
-    // Per-process dir cache lookup.
-    let pp = match pp_handle(processes, pid) {
-        Some(h) => h,
-        None => return NotifAction::Continue,
-    };
-    let mut perproc = pp.lock().await;
-
-    // Invalidate stale cache (fd reused for a different directory),
-    // and short-circuit EOF on a previously fully-drained entry.
-    if let Some((cached_target, entries)) = perproc.cow_dir_cache.get(&child_fd) {
-        if *cached_target != target {
-            perproc.cow_dir_cache.remove(&child_fd);
-        } else if entries.is_empty() {
-            perproc.cow_dir_cache.remove(&child_fd);
-            return NotifAction::ReturnValue(0);
-        }
-    }
-
-    // An unchanged directory is the kernel's listing exactly, unless this fd
-    // is already being served from the cache: switching midway would mix
-    // kernel and merged offsets.
-    if !needs_merge && !perproc.cow_dir_cache.contains_key(&child_fd) {
-        return NotifAction::Continue;
-    }
-    // The same in the other direction: the merge starts from the first entry,
-    // so a listing the kernel has already started stays with the kernel until
-    // it is rewound or reopened.
-    if !perproc.cow_dir_cache.contains_key(&child_fd)
-        && crate::sys::fs::parse_fdinfo(pid as i32, child_fd as i32).is_ok_and(|(_, pos)| pos != 0)
-    {
-        return NotifAction::Continue;
-    }
-
-    // Build cache on first call.
-    if !perproc.cow_dir_cache.contains_key(&child_fd) {
-        let entries = {
-            let st = cow_state.lock().await;
-            let cow = match st.branch.as_ref() {
-                Some(c) => c,
-                None => return NotifAction::Continue,
-            };
-            let merged = cow.list_merged_dir(&rel_path);
-            let upper_dir = cow.upper_dir().join(&rel_path);
-            let lower_dir = cow.workdir().join(&rel_path);
-
-            let mut out = Vec::new();
-            let mut d_off: i64 = 0;
-            for name in &merged {
-                d_off += 1;
-                let upper_p = upper_dir.join(name);
-                let lower_p = lower_dir.join(name);
-                let check = if upper_p.exists() || upper_p.is_symlink() {
-                    &upper_p
-                } else {
-                    &lower_p
-                };
-                let d_type = if check.is_dir() {
-                    DT_DIR
-                } else if check.is_symlink() {
-                    DT_LNK
-                } else {
-                    DT_REG
-                };
-                use std::os::unix::fs::MetadataExt;
-                let d_ino = std::fs::symlink_metadata(check)
-                    .map(|m| m.ino())
-                    .unwrap_or(0);
-                if let Some(rec) = build_dirent64(d_ino, d_off, d_type, name) {
-                    out.push(rec);
-                }
-            }
-            out
         };
-        perproc
-            .cow_dir_cache
-            .insert(child_fd, (target.clone(), entries));
-    }
-
-    let entries = match perproc.cow_dir_cache.get_mut(&child_fd) {
-        Some((_, e)) => e,
-        None => return NotifAction::Continue,
-    };
-
-    let mut result = Vec::new();
-    let mut consumed = 0;
-    for entry in entries.iter() {
-        if result.len() + entry.len() > buf_size {
-            break;
-        }
-        result.extend_from_slice(entry);
-        consumed += 1;
-    }
-
-    if consumed > 0 {
-        entries.drain(..consumed);
-    }
-    drop(perproc);
-
-    if !result.is_empty() {
-        if write_child_mem(notif_fd, notif.id, pid, buf_addr, &result).is_err() {
+        // An unchanged directory is the kernel's listing exactly, and one
+        // the kernel has already started stays with it until it is rewound
+        // or reopened: its offsets mean nothing to the merge. A listing the
+        // merge started stays with the merge for the same reason.
+        if !(cursor.is_ours() || (needs_merge && cursor.at_start())) {
             return NotifAction::Continue;
         }
-    }
+        (
+            cow.list_merged_dir(&rel_path),
+            cow.upper_dir().join(&rel_path),
+            cow.workdir().join(&rel_path),
+        )
+    };
 
-    NotifAction::ReturnValue(result.len() as i64)
+    cursor.answer(
+        notif,
+        notif_fd,
+        Path::new(&target),
+        names.into_iter(),
+        |name| stat_dirent(&upper_dir.join(name)).or_else(|| stat_dirent(&lower_dir.join(name))),
+    )
 }
 
 /// Handle chdir — redirect to COW upper directory if the target was created

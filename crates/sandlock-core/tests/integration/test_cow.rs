@@ -327,6 +327,62 @@ async fn listing_survives_a_create_midway(name: &str, first_write: &str) {
     let _ = fs::remove_dir_all(&workdir);
 }
 
+/// A merged listing keeps no state outside the directory's own position: a
+/// partial read followed by a reopen starts over, and so does a rewind.
+#[tokio::test]
+async fn test_seccomp_cow_listing_restarts_on_reopen_and_rewind() {
+    let workdir = temp_dir("seccomp-ls-restart");
+    let dir = workdir.join("big");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..5000 {
+        fs::write(dir.join(format!("file-{i:05}")), "").unwrap();
+    }
+
+    let policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read("/dev")
+        .fs_write(&workdir)
+        .workdir(&workdir)
+        .cwd(&workdir)
+        .on_exit(BranchAction::Abort)
+        .build()
+        .unwrap();
+
+    let script = concat!(
+        "import os\n",
+        "open('big/created', 'w').close()\n",
+        "it = os.scandir('big')\n",
+        "next(it)\n",
+        "it.close()\n",
+        "reopened = len(os.listdir('big'))\n",
+        "fd = os.open('big', os.O_RDONLY)\n",
+        "first = sorted(os.listdir(fd))\n",
+        "rewound = sorted(os.listdir(fd))\n",
+        "print('reopened=%d first=%d same=%s' % (reopened, len(first), first == rewound))\n",
+    );
+    match policy.clone().run(&["python3", "-c", script]).await {
+        Ok(r) => {
+            assert!(
+                r.success(),
+                "script should succeed, stderr: {}",
+                r.stderr_str().unwrap_or("")
+            );
+            assert_eq!(
+                r.stdout_str().unwrap_or("").trim(),
+                "reopened=5001 first=5001 same=True"
+            );
+        }
+        Err(e) => eprintln!("Seccomp COW listing restart test skipped: {}", e),
+    }
+
+    let _ = fs::remove_dir_all(&workdir);
+}
+
 /// The create is the first write of the run.
 #[tokio::test]
 async fn test_seccomp_cow_listing_survives_a_create_midway() {

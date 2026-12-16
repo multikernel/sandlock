@@ -146,11 +146,6 @@ pub struct PerProcessState {
     /// Credited back to the global total when the address space goes away
     /// (exec replaces it, or the process exits).
     pub mem_charged: u64,
-    /// COW directory dirent cache. Keyed by child's fd; value is
-    /// (host target path, sorted dirent bytes left to return).
-    /// Entries are invalidated when the fd is reused for a different
-    /// directory.
-    pub cow_dir_cache: HashMap<u32, (String, Vec<Vec<u8>>)>,
 }
 
 // ============================================================
@@ -488,7 +483,7 @@ impl Default for ProcessIndex {
 // CowState — copy-on-write filesystem state (global only)
 // ============================================================
 
-/// Global COW state. Per-process COW state (virtual cwd, dir cache)
+/// Global COW state. Per-process COW state (virtual cwd)
 /// lives in `PerProcessState`.
 pub struct CowState {
     /// Seccomp-based COW branch (None if COW disabled).
