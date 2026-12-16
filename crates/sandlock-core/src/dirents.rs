@@ -1,7 +1,8 @@
 // getdents answers the supervisor builds itself: the dirent64 encoder and
 // the deterministic listing.
 
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 
 use crate::procfs::{canon_proc_namespace, net};
 use crate::seccomp::notif::{dup_fd_from_pid, write_child_mem, NotifAction};
@@ -35,18 +36,10 @@ pub(crate) fn build_dirent64(d_ino: u64, d_off: i64, d_type: u8, name: &str) -> 
 }
 
 /// Handle getdents64/getdents for deterministic directory listing.
-///
-/// Entries come out ordered by a fixed hash of their name, and the child's
-/// own file position holds the hash of the last entry returned. Nothing is
-/// cached, and like an htree cookie the position stays valid when entries
-/// are added or removed between reads.
 pub(crate) async fn handle_sorted_getdents(notif: &SeccompNotif, notif_fd: RawFd) -> NotifAction {
-    let pid = notif.pid;
     let child_fd = (notif.data.args[0] & 0xFFFF_FFFF) as i32;
-    let buf_addr = notif.data.args[1];
-    let buf_size = (notif.data.args[2] & 0xFFFF_FFFF) as usize;
 
-    let dir_path = match std::fs::read_link(format!("/proc/{}/fd/{}", pid, child_fd)) {
+    let dir_path = match std::fs::read_link(format!("/proc/{}/fd/{}", notif.pid, child_fd)) {
         Ok(t) => t,
         Err(_) => return NotifAction::Continue,
     };
@@ -54,97 +47,141 @@ pub(crate) async fn handle_sorted_getdents(notif: &SeccompNotif, notif_fd: RawFd
         return NotifAction::Continue;
     }
 
-    let shared = match dup_fd_from_pid(pid, child_fd) {
-        Ok(fd) => fd,
-        Err(_) => return NotifAction::Continue,
-    };
-    let pos = unsafe { libc::lseek(shared.as_raw_fd(), 0, libc::SEEK_CUR) };
-    if pos < 0 {
+    let Some(cursor) = Cursor::of(notif.pid, child_fd) else {
         return NotifAction::Continue;
-    }
-    let dir = match std::fs::read_dir(format!("/proc/self/fd/{}", shared.as_raw_fd())) {
+    };
+    let through_fd = PathBuf::from(format!("/proc/self/fd/{}", cursor.fd.as_raw_fd()));
+    let dir = match std::fs::read_dir(&through_fd) {
         Ok(d) => d,
         Err(_) => return NotifAction::Continue,
     };
-
-    let mut names: Vec<(i64, String, u8, u64)> = Vec::new();
-    {
-        use std::os::unix::fs::MetadataExt;
-        let dot_ino = std::fs::symlink_metadata(&dir_path)
-            .map(|m| m.ino())
-            .unwrap_or(0);
-        let dotdot_ino = dir_path
-            .parent()
-            .and_then(|p| std::fs::symlink_metadata(p).ok())
-            .map(|m| m.ino())
-            .unwrap_or(dot_ino);
-        names.push((1, ".".to_string(), DT_DIR, dot_ino));
-        names.push((2, "..".to_string(), DT_DIR, dotdot_ino));
-    }
-    names.extend(dir.filter_map(|e| e.ok()).map(|e| {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let d_type = match e.file_type() {
-            Ok(ft) if ft.is_dir() => DT_DIR,
-            Ok(ft) if ft.is_symlink() => DT_LNK,
-            _ => DT_REG,
-        };
-        let d_ino = {
-            use std::os::linux::fs::MetadataExt;
-            e.metadata().map(|m| m.st_ino()).unwrap_or(0)
-        };
-        (dirent_cookie(&name), name, d_type, d_ino)
-    }));
-    names.retain(|n| n.0 > pos);
-    names.sort();
-
-    let mut result = Vec::new();
-    let mut last = pos;
-    let mut group_start = (0, pos);
-    for (cookie, name, d_type, d_ino) in &names {
-        let Some(entry) = build_dirent64(*d_ino, *cookie, *d_type, name) else {
-            continue;
-        };
-        if *cookie != last {
-            group_start = (result.len(), last);
-        }
-        if result.len() + entry.len() > buf_size {
-            // Entries sharing a cookie must land in one batch, or the
-            // resume point would skip the rest of them.
-            if *cookie == last {
-                (result, last) = (result[..group_start.0].to_vec(), group_start.1);
-            }
-            break;
-        }
-        result.extend_from_slice(&entry);
-        last = *cookie;
-    }
-    if result.is_empty() {
-        return if names.is_empty() {
-            NotifAction::ReturnValue(0)
-        } else {
-            NotifAction::Errno(libc::EINVAL)
-        };
-    }
-
-    if unsafe { libc::lseek(shared.as_raw_fd(), last, libc::SEEK_SET) } != last {
-        return NotifAction::Continue;
-    }
-    if write_child_mem(notif_fd, notif.id, pid, buf_addr, &result).is_err() {
-        unsafe { libc::lseek(shared.as_raw_fd(), pos, libc::SEEK_SET) };
-        return NotifAction::Errno(libc::EFAULT);
-    }
-    NotifAction::ReturnValue(result.len() as i64)
+    let names = dir
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned());
+    cursor.answer(notif, notif_fd, &dir_path, names, |name| {
+        stat_dirent(&through_fd.join(name))
+    })
 }
 
-/// FNV-1a of the name, kept stable across releases and hosts. Bounded to
-/// 40 bits because filesystems cap directory lseek offsets (ext4 linear
-/// directories at s_maxbytes); 1 and 2 are reserved for "." and "..".
+/// The child's own directory description and its file position, which
+/// holds the cookie of the last entry returned. Nothing is cached, and like
+/// an htree cookie the position stays valid when entries are added or
+/// removed between reads.
+pub(crate) struct Cursor {
+    fd: OwnedFd,
+    pos: i64,
+}
+
+impl Cursor {
+    pub(crate) fn of(pid: u32, child_fd: i32) -> Option<Self> {
+        let fd = dup_fd_from_pid(pid, child_fd).ok()?;
+        let pos = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_CUR) };
+        (pos >= 0).then_some(Self { fd, pos })
+    }
+
+    /// Answer one getdents with the entries of `names` past the position,
+    /// in cookie order. `stat` gives the type and inode of a name, and is
+    /// asked only for the entries that fit.
+    pub(crate) fn answer(
+        &self,
+        notif: &SeccompNotif,
+        notif_fd: RawFd,
+        dir_path: &Path,
+        names: impl Iterator<Item = String>,
+        stat: impl Fn(&str) -> Option<(u8, u64)>,
+    ) -> NotifAction {
+        let buf_addr = notif.data.args[1];
+        let buf_size = (notif.data.args[2] & 0xFFFF_FFFF) as usize;
+        let pos = self.pos;
+
+        let mut pending: Vec<(i64, String)> = [".", ".."]
+            .into_iter()
+            .map(str::to_string)
+            .chain(names)
+            .map(|name| (dirent_cookie(&name), name))
+            .filter(|(cookie, _)| *cookie > pos)
+            .collect();
+        pending.sort();
+
+        let mut result = Vec::new();
+        let mut last = pos;
+        let mut group_start = (0, pos);
+        for (cookie, name) in &pending {
+            let (d_type, d_ino) = match name.as_str() {
+                "." => stat_dirent(dir_path),
+                ".." => stat_dirent(dir_path.parent().unwrap_or(dir_path)),
+                name => stat(name),
+            }
+            .unwrap_or((DT_REG, 0));
+            let Some(entry) = build_dirent64(d_ino, *cookie, d_type, name) else {
+                continue;
+            };
+            if *cookie != last {
+                group_start = (result.len(), last);
+            }
+            if result.len() + entry.len() > buf_size {
+                // Entries sharing a cookie must land in one batch, or the
+                // resume point would skip the rest of them.
+                if *cookie == last {
+                    (result, last) = (result[..group_start.0].to_vec(), group_start.1);
+                }
+                break;
+            }
+            result.extend_from_slice(&entry);
+            last = *cookie;
+        }
+        if result.is_empty() {
+            return if pending.is_empty() {
+                NotifAction::ReturnValue(0)
+            } else {
+                NotifAction::Errno(libc::EINVAL)
+            };
+        }
+
+        if unsafe { libc::lseek(self.fd.as_raw_fd(), last, libc::SEEK_SET) } != last {
+            return NotifAction::Continue;
+        }
+        if write_child_mem(notif_fd, notif.id, notif.pid, buf_addr, &result).is_err() {
+            unsafe { libc::lseek(self.fd.as_raw_fd(), pos, libc::SEEK_SET) };
+            return NotifAction::Errno(libc::EFAULT);
+        }
+        NotifAction::ReturnValue(result.len() as i64)
+    }
+}
+
+/// The dirent type and inode of `path` itself, not of what it links to.
+pub(crate) fn stat_dirent(path: &Path) -> Option<(u8, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let d_type = if meta.is_dir() {
+        DT_DIR
+    } else if meta.file_type().is_symlink() {
+        DT_LNK
+    } else {
+        DT_REG
+    };
+    Some((d_type, meta.ino()))
+}
+
+/// Cookies sit in a band no filesystem's own directory offsets reach in
+/// practice, so a position says whose listing left it. The top stays at 40
+/// bits because filesystems cap directory lseek offsets (ext4 linear
+/// directories at s_maxbytes).
+const COOKIE_BASE: i64 = 1 << 39;
+
+/// FNV-1a of the name, kept stable across releases and hosts.
 fn dirent_cookie(name: &str) -> i64 {
-    const SPAN: u64 = (1 << 40) - 3;
-    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    (3 + hash % SPAN) as i64
+    const SPAN: u64 = (1 << 39) - 3;
+    match name {
+        "." => COOKIE_BASE + 1,
+        ".." => COOKIE_BASE + 2,
+        _ => {
+            let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            COOKIE_BASE + 3 + (hash % SPAN) as i64
+        }
+    }
 }
 
 #[cfg(test)]
@@ -175,5 +212,15 @@ mod tests {
     fn test_build_dirent64_rejects_oversize_name() {
         let name = "x".repeat(256);
         assert!(build_dirent64(1, 1, DT_REG, &name).is_none());
+    }
+
+    #[test]
+    fn test_dirent_cookie_stays_in_its_band() {
+        for name in [".", "..", "", "a", "file-00001"] {
+            let cookie = dirent_cookie(name);
+            assert!((COOKIE_BASE..COOKIE_BASE << 1).contains(&cookie));
+        }
+        assert!(dirent_cookie(".") < dirent_cookie(".."));
+        assert!(dirent_cookie("..") < dirent_cookie("a"));
     }
 }
