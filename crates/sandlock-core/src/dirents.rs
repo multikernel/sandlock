@@ -79,6 +79,16 @@ impl Cursor {
         (pos >= 0).then_some(Self { fd, pos })
     }
 
+    pub(crate) fn at_start(&self) -> bool {
+        self.pos == 0
+    }
+
+    /// Whether an earlier answer from here left the position, as opposed to
+    /// the kernel's own listing of the directory.
+    pub(crate) fn is_ours(&self) -> bool {
+        (COOKIE_BASE..COOKIE_BASE << 1).contains(&self.pos)
+    }
+
     /// Answer one getdents with the entries of `names` past the position,
     /// in cookie order. `stat` gives the type and inode of a name, and is
     /// asked only for the entries that fit.

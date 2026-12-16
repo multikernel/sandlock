@@ -728,6 +728,7 @@ fn encode_fh(
 
 /// The open flags and file offset of `fd` in process `pid`, from
 /// `/proc/<pid>/fdinfo/<fd>`.
+#[cfg(feature = "checkpoint")]
 pub(crate) fn parse_fdinfo(pid: i32, fd: i32) -> std::io::Result<(i32, u64)> {
     let content = std::fs::read_to_string(format!("/proc/{}/fdinfo/{}", pid, fd))?;
     let mut flags = 0i32;
