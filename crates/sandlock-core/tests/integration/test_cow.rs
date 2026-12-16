@@ -269,7 +269,7 @@ async fn test_seccomp_cow_open_directory() {
 /// Creating a file in a directory midway through listing it must not return
 /// the entries already read a second time; a fresh listing shows the file.
 /// `first_write` runs before the listing starts.
-async fn listing_survives_a_create_midway(name: &str, first_write: &str) {
+async fn listing_survives_a_create_midway(name: &str, first_write: &str, deterministic: bool) {
     let workdir = temp_dir(name);
     let dir = workdir.join("big");
     fs::create_dir_all(&dir).unwrap();
@@ -289,6 +289,7 @@ async fn listing_survives_a_create_midway(name: &str, first_write: &str) {
         .fs_write(&workdir)
         .workdir(&workdir)
         .cwd(&workdir)
+        .deterministic_dirs(deterministic)
         .on_exit(BranchAction::Abort)
         .build()
         .unwrap();
@@ -386,7 +387,7 @@ async fn test_seccomp_cow_listing_restarts_on_reopen_and_rewind() {
 /// The create is the first write of the run.
 #[tokio::test]
 async fn test_seccomp_cow_listing_survives_a_create_midway() {
-    listing_survives_a_create_midway("seccomp-ls-midway", "pass").await;
+    listing_survives_a_create_midway("seccomp-ls-midway", "pass", false).await;
 }
 
 /// A write elsewhere came first, so the listing starts from the kernel and
@@ -396,8 +397,15 @@ async fn test_seccomp_cow_listing_survives_a_create_midway_after_a_write_elsewhe
     listing_survives_a_create_midway(
         "seccomp-ls-midway-elsewhere",
         "open('elsewhere', 'w').close()",
+        false,
     )
     .await;
+}
+
+/// The sorted listing starts and the merge takes over at its cookie.
+#[tokio::test]
+async fn test_seccomp_cow_listing_survives_a_create_midway_when_sorted() {
+    listing_survives_a_create_midway("seccomp-ls-midway-sorted", "pass", true).await;
 }
 
 /// An openat whose mode register is set without O_CREAT must still reach a
