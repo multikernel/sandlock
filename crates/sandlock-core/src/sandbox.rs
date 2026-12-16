@@ -1876,7 +1876,10 @@ impl Sandbox {
         self.do_create(&[name], false).await
     }
 
-    /// Freeze the sandbox: hold fork notifications + SIGSTOP the process groups.
+    /// Freeze the sandbox: SIGSTOP the process groups.
+    ///
+    /// A fork in flight cannot slip through: the kernel makes a signal sent
+    /// to a group appear to happen after any fork it overlaps.
     pub(crate) async fn freeze(&self) -> Result<(), crate::error::SandlockError> {
         use crate::error::{SandboxRuntimeError, SandlockError};
         let rt = self
@@ -1885,15 +1888,11 @@ impl Sandbox {
             .ok_or(SandlockError::Runtime(SandboxRuntimeError::NotRunning))?;
         rt.child_pid
             .ok_or(SandlockError::Runtime(SandboxRuntimeError::NotRunning))?;
-        if let Some(ref resource) = rt.supervisor_resource {
-            let mut rs = resource.lock().await;
-            rs.hold_forks = true;
-        }
         let _ = rt.groups.signal(libc::SIGSTOP);
         Ok(())
     }
 
-    /// Thaw the sandbox: release held fork notifications + SIGCONT.
+    /// Thaw the sandbox: SIGCONT the process groups.
     pub(crate) async fn thaw(&self) -> Result<(), crate::error::SandlockError> {
         use crate::error::{SandboxRuntimeError, SandlockError};
         let rt = self
@@ -1902,11 +1901,6 @@ impl Sandbox {
             .ok_or(SandlockError::Runtime(SandboxRuntimeError::NotRunning))?;
         rt.child_pid
             .ok_or(SandlockError::Runtime(SandboxRuntimeError::NotRunning))?;
-        if let Some(ref resource) = rt.supervisor_resource {
-            let mut rs = resource.lock().await;
-            rs.hold_forks = false;
-            rs.held_notif_ids.clear();
-        }
         let _ = rt.groups.signal(libc::SIGCONT);
         Ok(())
     }
