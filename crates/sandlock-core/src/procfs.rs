@@ -1348,40 +1348,25 @@ fn through_task_root_and_cwd(
 
 /// Handle getdents64/getdents for deterministic directory listing.
 ///
-/// Reads the directory entries via `/proc/{pid}/fd/{fd}`, sorts them
-/// lexicographically by name, and returns them to the child in sorted order.
-/// This ensures `readdir()`, `ls`, `glob()` etc. produce the same order
-/// regardless of filesystem internals.
-pub(crate) async fn handle_sorted_getdents(
-    notif: &SeccompNotif,
-    processes: &Arc<ProcessIndex>,
-    notif_fd: RawFd,
-) -> NotifAction {
+/// Entries come out ordered by a fixed hash of their name, and the child's
+/// own file position holds the hash of the last entry returned. Nothing is
+/// cached, and like an htree cookie the position stays valid when entries
+/// are added or removed between reads.
+pub(crate) async fn handle_sorted_getdents(notif: &SeccompNotif, notif_fd: RawFd) -> NotifAction {
     let pid = notif.pid;
-    let child_fd = (notif.data.args[0] & 0xFFFF_FFFF) as u32;
+    let child_fd = (notif.data.args[0] & 0xFFFF_FFFF) as i32;
     let buf_addr = notif.data.args[1];
     let buf_size = (notif.data.args[2] & 0xFFFF_FFFF) as usize;
 
-    let link_path = format!("/proc/{}/fd/{}", pid, child_fd);
-    let dir_path = match std::fs::read_link(&link_path) {
+    let dir_path = match std::fs::read_link(format!("/proc/{}/fd/{}", pid, child_fd)) {
         Ok(t) => t,
         Err(_) => return NotifAction::Continue,
     };
-
     if net::lookup(&canon_proc_namespace(&dir_path.to_string_lossy())) != net::NetEntry::Outside {
         return NotifAction::Continue;
     }
 
-    let entry = match processes.entry_for(pid as i32) {
-        Some(e) => e,
-        None => return NotifAction::Continue,
-    };
-
-    // The child's own file position is the cursor into the sorted snapshot.
-    // It lives in the open file description, so a reopened directory (same fd
-    // number, fresh description) starts at 0 instead of inheriting the
-    // previous reader's progress, and rewinddir/seekdir stay coherent.
-    let shared = match dup_fd_from_pid(pid, child_fd as i32) {
+    let shared = match dup_fd_from_pid(pid, child_fd) {
         Ok(fd) => fd,
         Err(_) => return NotifAction::Continue,
     };
@@ -1389,94 +1374,89 @@ pub(crate) async fn handle_sorted_getdents(
     if pos < 0 {
         return NotifAction::Continue;
     }
-
-    let cache_key = (child_fd, dir_path.to_string_lossy().into_owned());
-    let mut perproc = entry.1.lock().await;
-
-    if pos == 0 || !perproc.procfs_dir_cache.contains_key(&cache_key) {
-        let dir = match std::fs::read_dir(&dir_path) {
-            Ok(d) => d,
-            Err(_) => return NotifAction::Continue,
-        };
-
-        let mut names: Vec<_> = Vec::new();
-        {
-            use std::os::unix::fs::MetadataExt;
-            let dot_ino = std::fs::symlink_metadata(&dir_path)
-                .map(|m| m.ino())
-                .unwrap_or(0);
-            let dotdot_ino = dir_path
-                .parent()
-                .and_then(|p| std::fs::symlink_metadata(p).ok())
-                .map(|m| m.ino())
-                .unwrap_or(dot_ino);
-            names.push((".".to_string(), DT_DIR, dot_ino));
-            names.push(("..".to_string(), DT_DIR, dotdot_ino));
-        }
-
-        names.extend(dir.filter_map(|e| e.ok()).map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let d_type = match e.file_type() {
-                Ok(ft) if ft.is_dir() => DT_DIR,
-                Ok(ft) if ft.is_symlink() => DT_LNK,
-                _ => DT_REG,
-            };
-            let d_ino = {
-                use std::os::linux::fs::MetadataExt;
-                e.metadata().map(|m| m.st_ino()).unwrap_or(0)
-            };
-            (name, d_type, d_ino)
-        }));
-
-        names.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let entries: Vec<Vec<u8>> = names
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (name, d_type, d_ino))| {
-                build_dirent64(*d_ino, (i + 1) as i64, *d_type, name)
-            })
-            .collect();
-
-        perproc.procfs_dir_cache.insert(cache_key.clone(), entries);
-    }
-
-    let entries = match perproc.procfs_dir_cache.get(&cache_key) {
-        Some(e) => e,
-        None => return NotifAction::Continue,
+    let dir = match std::fs::read_dir(format!("/proc/self/fd/{}", shared.as_raw_fd())) {
+        Ok(d) => d,
+        Err(_) => return NotifAction::Continue,
     };
 
-    let start = pos as usize;
-    if start >= entries.len() {
-        perproc.procfs_dir_cache.remove(&cache_key);
-        return NotifAction::ReturnValue(0);
+    let mut names: Vec<(i64, String, u8, u64)> = Vec::new();
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dot_ino = std::fs::symlink_metadata(&dir_path)
+            .map(|m| m.ino())
+            .unwrap_or(0);
+        let dotdot_ino = dir_path
+            .parent()
+            .and_then(|p| std::fs::symlink_metadata(p).ok())
+            .map(|m| m.ino())
+            .unwrap_or(dot_ino);
+        names.push((1, ".".to_string(), DT_DIR, dot_ino));
+        names.push((2, "..".to_string(), DT_DIR, dotdot_ino));
     }
+    names.extend(dir.filter_map(|e| e.ok()).map(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let d_type = match e.file_type() {
+            Ok(ft) if ft.is_dir() => DT_DIR,
+            Ok(ft) if ft.is_symlink() => DT_LNK,
+            _ => DT_REG,
+        };
+        let d_ino = {
+            use std::os::linux::fs::MetadataExt;
+            e.metadata().map(|m| m.st_ino()).unwrap_or(0)
+        };
+        (dirent_cookie(&name), name, d_type, d_ino)
+    }));
+    names.retain(|n| n.0 > pos);
+    names.sort();
 
     let mut result = Vec::new();
-    let mut consumed = 0;
-    for entry in &entries[start..] {
+    let mut last = pos;
+    let mut group_start = (0, pos);
+    for (cookie, name, d_type, d_ino) in &names {
+        let Some(entry) = build_dirent64(*d_ino, *cookie, *d_type, name) else {
+            continue;
+        };
+        if *cookie != last {
+            group_start = (result.len(), last);
+        }
         if result.len() + entry.len() > buf_size {
+            // Entries sharing a cookie must land in one batch, or the
+            // resume point would skip the rest of them.
+            if *cookie == last {
+                (result, last) = (result[..group_start.0].to_vec(), group_start.1);
+            }
             break;
         }
-        result.extend_from_slice(entry);
-        consumed += 1;
+        result.extend_from_slice(&entry);
+        last = *cookie;
     }
-    if consumed == 0 {
-        return NotifAction::Errno(libc::EINVAL);
+    if result.is_empty() {
+        return if names.is_empty() {
+            NotifAction::ReturnValue(0)
+        } else {
+            NotifAction::Errno(libc::EINVAL)
+        };
     }
 
-    drop(perproc);
-
-    let next = (start + consumed) as i64;
-    if unsafe { libc::lseek(shared.as_raw_fd(), next, libc::SEEK_SET) } != next {
+    if unsafe { libc::lseek(shared.as_raw_fd(), last, libc::SEEK_SET) } != last {
         return NotifAction::Continue;
     }
     if write_child_mem(notif_fd, notif.id, pid, buf_addr, &result).is_err() {
         unsafe { libc::lseek(shared.as_raw_fd(), pos, libc::SEEK_SET) };
         return NotifAction::Errno(libc::EFAULT);
     }
-
     NotifAction::ReturnValue(result.len() as i64)
+}
+
+/// FNV-1a of the name, kept stable across releases and hosts. Bounded to
+/// 40 bits because filesystems cap directory lseek offsets (ext4 linear
+/// directories at s_maxbytes); 1 and 2 are reserved for "." and "..".
+fn dirent_cookie(name: &str) -> i64 {
+    const SPAN: u64 = (1 << 40) - 3;
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    (3 + hash % SPAN) as i64
 }
 
 // ============================================================

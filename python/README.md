@@ -262,7 +262,7 @@ Sandlock always applies its default syscall blocklist.
 | `time_start` | `datetime \| str \| None` | `None` | Start time for time virtualization: RFC 3339 with an offset, or an aware `datetime` |
 | `no_randomize_memory` | `bool` | `False` | Disable ASLR |
 | `no_huge_pages` | `bool` | `False` | Disable Transparent Huge Pages |
-| `deterministic_dirs` | `bool` | `False` | Sort directory entries lexicographically |
+| `deterministic_dirs` | `bool` | `False` | Return directory entries in a fixed, host-independent order |
 
 #### Environment
 

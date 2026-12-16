@@ -274,35 +274,17 @@ async fn test_deterministic_dirs() {
         out1, out2,
         "Two directory scans should produce identical output with deterministic_dirs"
     );
-
-    // Verify the output is actually sorted (skip dot entries when the runtime
-    // exposes them).
-    let lines: Vec<&str> = out1.lines().filter(|l| *l != "." && *l != "..").collect();
-    let mut sorted = lines.clone();
-    sorted.sort();
-    assert_eq!(
-        lines, sorted,
-        "getdents output should be lexicographically sorted"
-    );
 }
 
-/// GNU rm probes a directory, closes it before EOF, then reopens it on the
-/// same fd number; the reopened listing must start over, not resume.
+/// Listing order must not depend on creation order, a directory reopened
+/// after a partial read (as GNU rm does) must start over, and deleting
+/// entries while reading must not skip the rest.
 #[tokio::test]
-async fn test_deterministic_dirs_reopen_after_partial_read() {
+async fn test_deterministic_dirs_stateless_listing() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().to_str().unwrap().to_string();
-    for d in ["probe", "victim/sub"] {
-        std::fs::create_dir_all(tmp.path().join(d)).unwrap();
-    }
-    for f in [
-        "probe/c",
-        "probe/a",
-        "probe/b",
-        "victim/a",
-        "victim/b",
-        "victim/sub/x",
-    ] {
+    std::fs::create_dir_all(tmp.path().join("victim/sub")).unwrap();
+    for f in ["victim/a", "victim/b", "victim/sub/x"] {
         std::fs::write(tmp.path().join(f), b"").unwrap();
     }
 
@@ -321,9 +303,18 @@ async fn test_deterministic_dirs_reopen_after_partial_read() {
     let script = format!(
         "python3 - <<'PY'\n\
          import os\n\
-         d = '{base}/probe'\n\
-         it = os.scandir(d); next(it); it.close()\n\
-         print(' '.join(e.name for e in os.scandir(d)))\n\
+         b = '{base}'\n\
+         for d, names in (('fwd', 'abcdefgh'), ('rev', 'hgfedcba')):\n\
+         \x20   os.mkdir(os.path.join(b, d))\n\
+         \x20   for n in names: open(os.path.join(b, d, n), 'w').close()\n\
+         fwd, rev = os.path.join(b, 'fwd'), os.path.join(b, 'rev')\n\
+         print(os.listdir(fwd) == os.listdir(rev))\n\
+         it = os.scandir(fwd); next(it); it.close()\n\
+         print(len(os.listdir(fwd)))\n\
+         big = os.path.join(b, 'big'); os.mkdir(big)\n\
+         for i in range(3000): open(os.path.join(big, 'f%04d' % i), 'w').close()\n\
+         for e in os.scandir(big): os.unlink(e.path)\n\
+         print(len(os.listdir(big)))\n\
          PY\n\
          rm -rf {base}/victim"
     );
@@ -333,9 +324,10 @@ async fn test_deterministic_dirs_reopen_after_partial_read() {
         "sandbox script failed: {}",
         String::from_utf8_lossy(r.stderr.as_deref().unwrap_or_default())
     );
+    let out = String::from_utf8_lossy(r.stdout.as_deref().unwrap_or_default());
     assert_eq!(
-        String::from_utf8_lossy(r.stdout.as_deref().unwrap_or_default()).trim(),
-        "a b c"
+        out.split_whitespace().collect::<Vec<_>>(),
+        ["True", "8", "0"]
     );
     assert!(
         !tmp.path().join("victim").exists(),
