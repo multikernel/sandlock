@@ -152,8 +152,8 @@ pub struct PerProcessState {
     /// Entries are invalidated when the fd is reused for a different
     /// directory.
     pub cow_dir_cache: HashMap<u32, (String, Vec<Vec<u8>>)>,
-    /// /proc directory dirent cache. Keyed by (child fd, target
-    /// path); same drain-on-EOF semantics as cow_dir_cache.
+    /// Sorted dirent snapshots for deterministic_dirs, keyed by (child fd,
+    /// target path) and indexed by the child's own file position.
     pub procfs_dir_cache: HashMap<(u32, String), Vec<Vec<u8>>>,
 }
 

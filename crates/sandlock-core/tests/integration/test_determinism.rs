@@ -286,6 +286,63 @@ async fn test_deterministic_dirs() {
     );
 }
 
+/// GNU rm probes a directory, closes it before EOF, then reopens it on the
+/// same fd number; the reopened listing must start over, not resume.
+#[tokio::test]
+async fn test_deterministic_dirs_reopen_after_partial_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().to_str().unwrap().to_string();
+    for d in ["probe", "victim/sub"] {
+        std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+    }
+    for f in [
+        "probe/c",
+        "probe/a",
+        "probe/b",
+        "victim/a",
+        "victim/b",
+        "victim/sub/x",
+    ] {
+        std::fs::write(tmp.path().join(f), b"").unwrap();
+    }
+
+    let policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_write(&base)
+        .deterministic_dirs(true)
+        .build()
+        .unwrap();
+
+    let script = format!(
+        "python3 - <<'PY'\n\
+         import os\n\
+         d = '{base}/probe'\n\
+         it = os.scandir(d); next(it); it.close()\n\
+         print(' '.join(e.name for e in os.scandir(d)))\n\
+         PY\n\
+         rm -rf {base}/victim"
+    );
+    let r = policy.clone().run(&["sh", "-c", &script]).await.unwrap();
+    assert!(
+        r.success(),
+        "sandbox script failed: {}",
+        String::from_utf8_lossy(r.stderr.as_deref().unwrap_or_default())
+    );
+    assert_eq!(
+        String::from_utf8_lossy(r.stdout.as_deref().unwrap_or_default()).trim(),
+        "a b c"
+    );
+    assert!(
+        !tmp.path().join("victim").exists(),
+        "rm -rf left the tree behind"
+    );
+}
+
 /// Test that hostname virtualizes uname() and every file naming the host.
 #[tokio::test]
 async fn test_hostname_virtualization() {
