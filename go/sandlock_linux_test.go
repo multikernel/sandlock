@@ -187,6 +187,7 @@ func TestSizeAndTimeRefusedByCore(t *testing.T) {
 		{&sandlock.Sandbox{MaxMemory: "1.5G"}, "max_memory"},
 		{&sandlock.Sandbox{MaxDisk: "1T"}, "max_disk"},
 		{&sandlock.Sandbox{TimeStart: "1767225600"}, "time_start"},
+		{&sandlock.Sandbox{TimeFreeze: "1767225600"}, "time_freeze"},
 	}
 	for _, c := range cases {
 		if _, err := c.sb.Run(context.Background(), "true"); err == nil || !strings.Contains(err.Error(), c.knob) {
@@ -204,6 +205,18 @@ func TestTimeStartBeforeEpoch(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(res.Stdout)); got != "1969" {
 		t.Fatalf("year = %q, want 1969 (stderr=%q)", got, res.Stderr)
+	}
+}
+
+func TestTimeFreeze(t *testing.T) {
+	requireLandlock(t)
+	sb := &sandlock.Sandbox{FSReadable: rootfs, MaxMemory: "64M", TimeFreeze: "2000-06-15T00:00:00Z"}
+	res, err := sb.Run(context.Background(), "sh", "-c", "date +%s; sleep 1.2; date +%s")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := strings.Fields(string(res.Stdout)); len(got) != 2 || got[0] != "961027200" || got[1] != got[0] {
+		t.Fatalf("clock = %q, want 961027200 twice (stderr=%q)", got, res.Stderr)
 	}
 }
 

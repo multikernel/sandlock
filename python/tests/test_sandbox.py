@@ -1030,6 +1030,12 @@ class TestNewPolicyFields:
         assert result.success
         assert result.stdout.strip() == b"2000"
 
+    def test_time_freeze(self):
+        p = _policy(time_freeze="2000-06-15T00:00:00Z")
+        result = p.run(["sh", "-c", "date +%s; sleep 1.2; date +%s"])
+        assert result.success
+        assert result.stdout.split() == [b"961027200", b"961027200"]
+
     def test_time_start_before_epoch(self):
         p = _policy(time_start="1969-07-20T20:17:00Z")
         result = p.run(["date", "-u", "+%Y"])

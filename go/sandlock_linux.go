@@ -182,7 +182,7 @@ func (s *Sandbox) validateStrings() error {
 		s.ExtraAllowSyscalls, s.ExtraDenySyscalls,
 		s.approvableNetAllow(),
 		{s.Workdir, s.Cwd, s.Chroot, s.FSStorage, s.MaxMemory, s.MaxDisk,
-			s.TimeStart, s.HTTPCAFile, s.HTTPKeyFile, s.Name},
+			s.TimeStart, s.TimeFreeze, s.HTTPCAFile, s.HTTPKeyFile, s.Name},
 	}
 	for _, g := range groups {
 		for _, v := range g {
@@ -406,6 +406,11 @@ func (s *Sandbox) buildPolicy() (*C.sandlock_sandbox_t, error) {
 		str(func(b *C.sandlock_builder_t, c *C.char) *C.sandlock_builder_t {
 			return C.sandlock_sandbox_builder_time_start(b, c)
 		}, s.TimeStart)
+	}
+	if s.TimeFreeze != "" {
+		str(func(b *C.sandlock_builder_t, c *C.char) *C.sandlock_builder_t {
+			return C.sandlock_sandbox_builder_time_freeze(b, c)
+		}, s.TimeFreeze)
 	}
 	if s.NoRandomizeMemory {
 		b = C.sandlock_sandbox_builder_no_randomize_memory(b, cbool(true))
