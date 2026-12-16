@@ -35,6 +35,10 @@ pub(crate) struct SandboxFeatures {
     /// Every task that could mutate argv must be frozen before a consumer
     /// reads it, and fork events are traced so the freeze sees every task.
     pub(crate) argv_safety_required: bool,
+    /// Process creation and exit go through the supervisor. Off unless a
+    /// process limit or a policy callback needs them, because a trapped fork
+    /// that a signal interrupts fails with an EINTR no caller expects.
+    pub(crate) fork_supervision: bool,
     pub(crate) sysv_ipc_allowed: bool,
     /// Whether an outbound allow layer is active. Derived from the separated
     /// configuration (explicit allow rules plus HTTP reachability, with
@@ -78,6 +82,9 @@ impl SandboxFeatures {
             port_remap: sandbox.port_remap,
             http_acl,
             argv_safety_required: policy_events.contains(SyscallCategory::Exec) || exec_handler,
+            fork_supervision: sandbox.max_processes.is_some()
+                || sandbox.policy_fn.is_some()
+                || exec_handler,
             sysv_ipc_allowed: sandbox.allows_sysv_ipc(),
             net_allow_present: sandbox.net_allow_is_active()
                 || !sandbox.approvable_net_allow().is_empty(),

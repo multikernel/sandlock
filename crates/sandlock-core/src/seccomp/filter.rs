@@ -109,12 +109,15 @@ impl SyscallList {
     }
 }
 
-const BASE_NOTIF_SYSCALLS: &[i64] = &[
+const FORK_NOTIF_SYSCALLS: &[i64] = &[
     libc::SYS_clone,
     // A process that never makes another notified syscall still registers
     // on its way out, so its exit can release its process slot.
     libc::SYS_exit,
     libc::SYS_exit_group,
+];
+
+const BASE_NOTIF_SYSCALLS: &[i64] = &[
     // Signals reach the sandbox by process group, so the supervisor has to
     // see every group the sandbox makes or tries to join.
     libc::SYS_setsid,
@@ -416,11 +419,14 @@ const PORT_REMAP_SYSCALLS: &[i64] = &[libc::SYS_bind, libc::SYS_getsockname];
 /// Syscalls that need `SECCOMP_RET_USER_NOTIF`.
 fn notify_syscalls(features: &SandboxFeatures, deny: &[u32]) -> Vec<u32> {
     let mut nrs = SyscallList::with(BASE_NOTIF_SYSCALLS);
-    nrs.push_optional(arch::sys_vfork());
+    if features.fork_supervision {
+        nrs.extend(FORK_NOTIF_SYSCALLS);
+        nrs.push_optional(arch::sys_vfork());
 
-    // Bare fork(2) creates a process like any clone: left out of the
-    // filter it would never be counted against the process limit.
-    nrs.push_optional(arch::sys_fork());
+        // Bare fork(2) creates a process like any clone: left out of the
+        // filter it would never be counted against the process limit.
+        nrs.push_optional(arch::sys_fork());
+    }
 
     if features.memory_limit {
         nrs.extend(MEMORY_NOTIF_SYSCALLS);
