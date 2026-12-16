@@ -1,5 +1,6 @@
 # Driven by packaging/build.sh, which runs nfpm from the staging directory.
-# NAME is sandlock-dev for .deb and sandlock-devel for .rpm.
+# NAME is sandlock-dev for .deb and sandlock-devel for .rpm; build.sh fills
+# in @SONAME@ from the library.
 name: ${NAME}
 version: ${VERSION}
 arch: ${ARCH}
@@ -30,16 +31,24 @@ contents:
 
   # Fedora and RHEL only search /usr/lib64 for 64-bit libraries.
   - src: ./libsandlock_ffi.so
-    dst: /usr/lib/libsandlock_ffi.so
+    dst: /usr/lib/@SONAME@
     file_info: {mode: 0755}
+    packager: deb
+  - src: @SONAME@
+    dst: /usr/lib/libsandlock_ffi.so
+    type: symlink
     packager: deb
   - src: ./sandlock-lib.pc
     dst: /usr/lib/pkgconfig/sandlock.pc
     file_info: {mode: 0644}
     packager: deb
   - src: ./libsandlock_ffi.so
-    dst: /usr/lib64/libsandlock_ffi.so
+    dst: /usr/lib64/@SONAME@
     file_info: {mode: 0755}
+    packager: rpm
+  - src: @SONAME@
+    dst: /usr/lib64/libsandlock_ffi.so
+    type: symlink
     packager: rpm
   - src: ./sandlock-lib64.pc
     dst: /usr/lib64/pkgconfig/sandlock.pc

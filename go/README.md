@@ -46,7 +46,7 @@ For development without installing, build with `-tags sandlock_repo`, which
 points cgo at this checkout's `target/release`:
 
 ```bash
-cargo build --release -p sandlock-ffi    # writes target/release/libsandlock_ffi.so
+make ffi    # writes target/release/libsandlock_ffi.so and its soname link
 cd go && go build -tags sandlock_repo ./...
 # run the test suite the same way:
 go test -tags sandlock_repo ./...

@@ -269,7 +269,7 @@ jobs:
           go-version: "1.23"
 
       - name: Build FFI library
-        run: cargo build --release -p sandlock-ffi
+        run: make ffi
 
       - name: Vet and test
         working-directory: go

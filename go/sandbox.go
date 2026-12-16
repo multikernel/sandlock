@@ -12,7 +12,7 @@
 //
 // cgo links against libsandlock_ffi, which is produced by the Rust workspace:
 //
-//	cargo build --release        # writes target/release/libsandlock_ffi.so
+//	make ffi        # writes target/release/libsandlock_ffi.so and its soname link
 //	cd go && go test ./...
 //
 // The default cgo link flags resolve the library relative to this package

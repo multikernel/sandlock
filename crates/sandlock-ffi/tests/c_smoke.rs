@@ -68,6 +68,12 @@ fn c_smoke_compiles_and_runs() {
     })
     .expect("libsandlock_ffi cdylib should exist in target output");
 
+    // The C binary records the soname as its NEEDED entry, and cargo only
+    // writes the unversioned file.
+    let soname_link = cdylib_dir.join(env!("SANDLOCK_FFI_SONAME"));
+    let _ = std::fs::remove_file(&soname_link);
+    std::os::unix::fs::symlink("libsandlock_ffi.so", &soname_link).expect("create soname symlink");
+
     struct Library(*mut libc::c_void);
     impl Drop for Library {
         fn drop(&mut self) {
