@@ -93,6 +93,10 @@ struct RunArgs {
     #[arg(long)]
     time_start: Option<String>,
 
+    /// Stop the wall clock at this RFC 3339 instant for the whole run
+    #[arg(long, conflicts_with = "time_start")]
+    time_freeze: Option<String>,
+
     /// Mount a host path inside the sandbox; append :ro for read-only
     /// (e.g. --fs-mount /work:/host/path or --fs-mount /work:/host/path:ro)
     #[arg(long = "fs-mount", value_name = "VIRTUAL:HOST[:ro]")]
@@ -677,6 +681,9 @@ async fn run_command(args: RunArgs) -> Result<i32> {
         if let Some(t) = base.time_start {
             b = b.time_start(t);
         }
+        if let Some(t) = base.time_freeze {
+            b = b.time_freeze(t);
+        }
         // Network virtualization
         b = b.port_remap(base.port_remap);
         // Process identity
@@ -799,8 +806,14 @@ async fn run_command(args: RunArgs) -> Result<i32> {
     if let Some(ref m) = args.max_memory {
         builder = builder.max_memory(ByteSize::parse(m)?);
     }
+    // A clock flag replaces whichever clock the profile set.
     if let Some(ref ts) = args.time_start {
+        builder.time_freeze = None;
         builder = builder.time_start(parse_timestamp("--time-start", ts)?);
+    }
+    if let Some(ref ts) = args.time_freeze {
+        builder.time_start = None;
+        builder = builder.time_freeze(parse_timestamp("--time-freeze", ts)?);
     }
     if let Some(ref s) = args.max_disk {
         builder = builder.max_disk(ByteSize::parse(s)?);
@@ -1058,6 +1071,9 @@ fn validate_no_supervisor(args: &RunArgs) -> Result<()> {
     if args.time_start.is_some() {
         bad.push("--time-start");
     }
+    if args.time_freeze.is_some() {
+        bad.push("--time-freeze");
+    }
     if pb.no_randomize_memory {
         bad.push("--no-randomize-memory");
     }
@@ -1210,6 +1226,9 @@ fn validate_no_supervisor_profile(profile: &Sandbox, source: &str) -> Result<()>
     }
     if profile.time_start.is_some() {
         bad.push("[determinism].time_start");
+    }
+    if profile.time_freeze.is_some() {
+        bad.push("[determinism].time_freeze");
     }
     if profile.deterministic_dirs {
         bad.push("[determinism].deterministic_dirs");
