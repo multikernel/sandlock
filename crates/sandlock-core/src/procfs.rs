@@ -219,7 +219,12 @@ pub(crate) async fn render_virtual_file(
             let total = processes.len() as u32;
             let last_pid = processes.max_pid().unwrap_or(0);
             let rs = resource.lock().await;
-            generate_loadavg(&rs.load_avg, rs.proc_count, total, last_pid)
+            generate_loadavg(
+                &rs.load_avg,
+                rs.proc_count.max(processes.process_count()),
+                total,
+                last_pid,
+            )
         }
         VirtualFile::Mounts => {
             let (root, mounts, ro, root_ro) = mounts_args();

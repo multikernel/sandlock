@@ -267,6 +267,45 @@ async fn test_process_limit_unset_is_unlimited() {
     );
 }
 
+/// fork never fails with EINTR natively, but a trapped one does when a signal
+/// lands before the supervisor receives it (issue #235). Without a process
+/// limit fork is not trapped, so a SIGCHLD handler without SA_RESTART, which
+/// is what dash installs, must never see one fail.
+#[tokio::test]
+async fn test_fork_is_not_interrupted_without_a_process_limit() {
+    let out = temp_path("fork-eintr");
+    let script = format!(
+        concat!(
+            "import ctypes, os, signal\n",
+            "libc = ctypes.CDLL(None, use_errno=True)\n",
+            "signal.signal(signal.SIGCHLD, lambda *a: None)\n",
+            "fails = 0\n",
+            "for i in range(2000):\n",
+            "  pid = libc.fork()\n",
+            "  if pid == 0:\n",
+            "    os._exit(0)\n",
+            "  if pid < 0:\n",
+            "    fails += 1\n",
+            "  try:\n",
+            "    while os.waitpid(-1, os.WNOHANG)[0] > 0:\n",
+            "      pass\n",
+            "  except ChildProcessError:\n",
+            "    pass\n",
+            "open('{}', 'w').write(str(fails))\n",
+        ),
+        out.display()
+    );
+    let policy = base_policy().build().unwrap();
+    policy
+        .clone()
+        .run_interactive(&["python3", "-c", &script])
+        .await
+        .unwrap();
+    let fails = std::fs::read_to_string(&out).expect("temp file should exist");
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(fails, "0", "forks failed under the default policy");
+}
+
 /// Run `script` under `max_processes` and return what it wrote to `{out}`.
 async fn run_under_process_limit(name: &str, max_processes: u32, script: &str) -> String {
     let out = temp_path(name);
