@@ -1376,12 +1376,24 @@ pub(crate) async fn handle_sorted_getdents(
         Some(e) => e,
         None => return NotifAction::Continue,
     };
+
+    // The child's own file position is the cursor into the sorted snapshot.
+    // It lives in the open file description, so a reopened directory (same fd
+    // number, fresh description) starts at 0 instead of inheriting the
+    // previous reader's progress, and rewinddir/seekdir stay coherent.
+    let shared = match dup_fd_from_pid(pid, child_fd as i32) {
+        Ok(fd) => fd,
+        Err(_) => return NotifAction::Continue,
+    };
+    let pos = unsafe { libc::lseek(shared.as_raw_fd(), 0, libc::SEEK_CUR) };
+    if pos < 0 {
+        return NotifAction::Continue;
+    }
+
     let cache_key = (child_fd, dir_path.to_string_lossy().into_owned());
     let mut perproc = entry.1.lock().await;
 
-    // Build and cache sorted entries on first call for this open directory.
-    // Remove an empty cache on EOF so later fd reuse can rebuild entries.
-    if !perproc.procfs_dir_cache.contains_key(&cache_key) {
+    if pos == 0 || !perproc.procfs_dir_cache.contains_key(&cache_key) {
         let dir = match std::fs::read_dir(&dir_path) {
             Ok(d) => d,
             Err(_) => return NotifAction::Continue,
@@ -1429,38 +1441,39 @@ pub(crate) async fn handle_sorted_getdents(
         perproc.procfs_dir_cache.insert(cache_key.clone(), entries);
     }
 
-    let entries = match perproc.procfs_dir_cache.get_mut(&cache_key) {
+    let entries = match perproc.procfs_dir_cache.get(&cache_key) {
         Some(e) => e,
         None => return NotifAction::Continue,
     };
 
-    // Empty cache = already fully drained on a prior call → return 0 (EOF).
-    if entries.is_empty() {
+    let start = pos as usize;
+    if start >= entries.len() {
         perproc.procfs_dir_cache.remove(&cache_key);
         return NotifAction::ReturnValue(0);
     }
 
-    // Pack as many entries as fit into the child's buffer.
     let mut result = Vec::new();
     let mut consumed = 0;
-    for entry in entries.iter() {
+    for entry in &entries[start..] {
         if result.len() + entry.len() > buf_size {
             break;
         }
         result.extend_from_slice(entry);
         consumed += 1;
     }
-
-    if consumed > 0 {
-        entries.drain(..consumed);
+    if consumed == 0 {
+        return NotifAction::Errno(libc::EINVAL);
     }
 
     drop(perproc);
 
-    if !result.is_empty() {
-        if write_child_mem(notif_fd, notif.id, pid, buf_addr, &result).is_err() {
-            return NotifAction::Continue;
-        }
+    let next = (start + consumed) as i64;
+    if unsafe { libc::lseek(shared.as_raw_fd(), next, libc::SEEK_SET) } != next {
+        return NotifAction::Continue;
+    }
+    if write_child_mem(notif_fd, notif.id, pid, buf_addr, &result).is_err() {
+        unsafe { libc::lseek(shared.as_raw_fd(), pos, libc::SEEK_SET) };
+        return NotifAction::Errno(libc::EFAULT);
     }
 
     NotifAction::ReturnValue(result.len() as i64)
