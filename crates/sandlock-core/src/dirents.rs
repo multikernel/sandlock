@@ -35,6 +35,22 @@ pub(crate) fn build_dirent64(d_ino: u64, d_off: i64, d_type: u8, name: &str) -> 
     Some(buf)
 }
 
+/// Build a single linux_dirent entry, what the old getdents returns: the
+/// name starts where dirent64 keeps d_type, and d_type is the last byte.
+/// Both layouts round to the same record length.
+pub(crate) fn build_legacy_dirent(
+    d_ino: u64,
+    d_off: i64,
+    d_type: u8,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let mut record = build_dirent64(d_ino, d_off, d_type, name)?;
+    record[18..].fill(0);
+    record[18..18 + name.len()].copy_from_slice(name.as_bytes());
+    *record.last_mut()? = d_type;
+    Some(record)
+}
+
 /// Handle getdents64/getdents for deterministic directory listing.
 pub(crate) async fn handle_sorted_getdents(notif: &SeccompNotif, notif_fd: RawFd) -> NotifAction {
     let child_fd = (notif.data.args[0] & 0xFFFF_FFFF) as i32;
@@ -103,6 +119,11 @@ impl Cursor {
         let buf_addr = notif.data.args[1];
         let buf_size = (notif.data.args[2] & 0xFFFF_FFFF) as usize;
         let pos = self.pos;
+        let build = if Some(notif.data.nr as i64) == crate::arch::sys_getdents() {
+            build_legacy_dirent
+        } else {
+            build_dirent64
+        };
 
         let mut pending: Vec<(i64, String)> = [".", ".."]
             .into_iter()
@@ -123,7 +144,7 @@ impl Cursor {
                 name => stat(name),
             }
             .unwrap_or((DT_REG, 0));
-            let Some(entry) = build_dirent64(d_ino, *cookie, d_type, name) else {
+            let Some(entry) = build(d_ino, *cookie, d_type, name) else {
                 continue;
             };
             if *cookie != last {
@@ -222,6 +243,17 @@ mod tests {
     fn test_build_dirent64_rejects_oversize_name() {
         let name = "x".repeat(256);
         assert!(build_dirent64(1, 1, DT_REG, &name).is_none());
+    }
+
+    #[test]
+    fn test_build_legacy_dirent() {
+        let entry = build_legacy_dirent(12345, 7, DT_DIR, "1234").unwrap();
+        assert_eq!(entry.len(), 24);
+        assert_eq!(u64::from_ne_bytes(entry[0..8].try_into().unwrap()), 12345);
+        assert_eq!(i64::from_ne_bytes(entry[8..16].try_into().unwrap()), 7);
+        assert_eq!(u16::from_ne_bytes(entry[16..18].try_into().unwrap()), 24);
+        assert_eq!(&entry[18..23], b"1234\0");
+        assert_eq!(entry[23], DT_DIR);
     }
 
     #[test]
