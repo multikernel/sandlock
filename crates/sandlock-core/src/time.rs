@@ -20,6 +20,40 @@ fn is_shifted_clock(clockid: i64) -> bool {
     clockid == libc::CLOCK_REALTIME as i64 || clockid == libc::CLOCK_REALTIME_COARSE as i64
 }
 
+/// How the sandbox's wall clock relates to the host's. Only the realtime
+/// clocks are virtual; the monotonic and CPU-time clocks always read real time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VirtualClock {
+    /// Real time plus a fixed number of seconds.
+    Shift(i64),
+    /// One instant, as seconds and nanoseconds since the epoch.
+    Freeze(i64, i64),
+}
+
+impl VirtualClock {
+    pub(crate) fn of(start: Option<SystemTime>, freeze: Option<SystemTime>) -> Option<Self> {
+        match (start, freeze) {
+            (_, Some(t)) => Some(Self::Freeze(epoch_secs(t), epoch_subsec_nanos(t))),
+            (Some(t), None) => Some(Self::Shift(calculate_time_offset(t))),
+            (None, None) => None,
+        }
+    }
+
+    /// The real instant, in nanoseconds since the epoch, at which a deadline
+    /// the child computed from its wall clock arrives. Under a frozen clock the
+    /// child measures every deadline from the frozen instant, so the wait it
+    /// asked for starts now.
+    fn real_deadline(self, virtual_nanos: i128) -> i128 {
+        match self {
+            Self::Shift(offset) => virtual_nanos - i128::from(offset) * i128::from(NANOS_PER_SEC),
+            Self::Freeze(sec, nsec) => {
+                let frozen = i128::from(sec) * i128::from(NANOS_PER_SEC) + i128::from(nsec);
+                now_nanos() + virtual_nanos - frozen
+            }
+        }
+    }
+}
+
 /// Calculate the time offset in seconds.
 /// offset = desired_start_time - current_real_time
 /// So that: virtual_time = real_time + offset
@@ -39,11 +73,21 @@ fn epoch_secs(t: SystemTime) -> i64 {
     }
 }
 
+/// The nanoseconds past [`epoch_secs`], so the pair is a valid timespec.
+fn epoch_subsec_nanos(t: SystemTime) -> i64 {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::from(d.subsec_nanos()),
+        Err(e) => match e.duration().subsec_nanos() {
+            0 => 0,
+            n => NANOS_PER_SEC - i64::from(n),
+        },
+    }
+}
+
 /// Handle clock_nanosleep/timerfd_settime/timer_settime with TIMER_ABSTIME.
 ///
-/// An absolute deadline on CLOCK_REALTIME was computed from the vDSO-shifted
-/// wall clock (offset added), so the offset is taken out and the real
-/// deadline is what counts. clock_nanosleep is answered by the supervisor
+/// An absolute deadline on CLOCK_REALTIME was computed from the virtual wall
+/// clock, so it is converted to the real deadline that counts. clock_nanosleep is answered by the supervisor
 /// sleeping until then; for the timers the kernel receives the real deadline
 /// in the caller's itimerspec. The monotonic and CPU-time clocks are never
 /// shifted, so their deadlines pass through untouched.
@@ -55,8 +99,12 @@ fn epoch_secs(t: SystemTime) -> i64 {
 /// between our adjustment and the kernel's read, but the only effect is
 /// that virtual-time bookkeeping is bypassed for that one call. No
 /// security boundary depends on the value we read or wrote.
-pub(crate) fn handle_timer(notif: &SeccompNotif, time_offset: i64, notif_fd: RawFd) -> NotifAction {
-    if time_offset == 0 {
+pub(crate) fn handle_timer(
+    notif: &SeccompNotif,
+    clock: VirtualClock,
+    notif_fd: RawFd,
+) -> NotifAction {
+    if clock == VirtualClock::Shift(0) {
         return NotifAction::Continue;
     }
 
@@ -86,9 +134,8 @@ pub(crate) fn handle_timer(notif: &SeccompNotif, time_offset: i64, notif_fd: Raw
         // which fails it as it would without time_start.
         return match read_timespec(notif_fd, notif.id, notif.pid, ts_addr) {
             Some((sec, nsec)) if sec >= 0 && (0..NANOS_PER_SEC).contains(&nsec) => {
-                let deadline = (i128::from(sec) - i128::from(time_offset))
-                    * i128::from(NANOS_PER_SEC)
-                    + i128::from(nsec);
+                let deadline = clock
+                    .real_deadline(i128::from(sec) * i128::from(NANOS_PER_SEC) + i128::from(nsec));
                 sleep_until(deadline, notif_fd, notif.id, notif.pid)
             }
             _ => NotifAction::Continue,
@@ -108,13 +155,7 @@ pub(crate) fn handle_timer(notif: &SeccompNotif, time_offset: i64, notif_fd: Raw
         if itimerspec_addr == 0 {
             return NotifAction::Continue;
         }
-        adjust_tv_sec(
-            notif_fd,
-            notif.id,
-            notif.pid,
-            itimerspec_addr + 16,
-            time_offset,
-        );
+        adjust_deadline(notif_fd, notif.id, notif.pid, itimerspec_addr + 16, clock);
     }
 
     NotifAction::Continue
@@ -204,15 +245,24 @@ fn read_timespec(notif_fd: RawFd, notif_id: u64, pid: u32, addr: u64) -> Option<
     Some((sec, nsec))
 }
 
-/// Read tv_sec from child memory at `addr`, subtract `offset`, write back.
-fn adjust_tv_sec(notif_fd: RawFd, notif_id: u64, pid: u32, addr: u64, offset: i64) {
-    let bytes = match read_child_mem(notif_fd, notif_id, pid, addr, 8) {
-        Ok(b) if b.len() == 8 => b,
-        _ => return,
+/// Rewrite the absolute timespec at `addr` to the real deadline. A zero
+/// it_value disarms the timer and stays as it is; a deadline already past
+/// becomes the earliest one the kernel accepts, so the timer fires at once.
+fn adjust_deadline(notif_fd: RawFd, notif_id: u64, pid: u32, addr: u64, clock: VirtualClock) {
+    let Some((sec, nsec)) = read_timespec(notif_fd, notif_id, pid, addr) else {
+        return;
     };
-    let tv_sec = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
-    let adjusted = tv_sec - offset;
-    let _ = write_child_mem(notif_fd, notif_id, pid, addr, &adjusted.to_ne_bytes());
+    if (sec, nsec) == (0, 0) || !(0..NANOS_PER_SEC).contains(&nsec) {
+        return;
+    }
+    let real = clock
+        .real_deadline(i128::from(sec) * i128::from(NANOS_PER_SEC) + i128::from(nsec))
+        .max(1);
+    let per_sec = i128::from(NANOS_PER_SEC);
+    let mut bytes = Vec::with_capacity(16);
+    bytes.extend_from_slice(&((real / per_sec) as i64).to_ne_bytes());
+    bytes.extend_from_slice(&((real % per_sec) as i64).to_ne_bytes());
+    let _ = write_child_mem(notif_fd, notif_id, pid, addr, &bytes);
 }
 
 #[cfg(test)]
@@ -267,6 +317,30 @@ mod tests {
     fn test_epoch_secs_floors_before_epoch() {
         let t = SystemTime::UNIX_EPOCH - Duration::from_millis(1500);
         assert_eq!(epoch_secs(t), -2);
+        assert_eq!(epoch_subsec_nanos(t), 500_000_000);
+    }
+
+    #[test]
+    fn test_virtual_clock_of() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_millis(961_027_200_250);
+        assert_eq!(VirtualClock::of(None, None), None);
+        assert_eq!(
+            VirtualClock::of(None, Some(t)),
+            Some(VirtualClock::Freeze(961_027_200, 250_000_000))
+        );
+        assert!(matches!(
+            VirtualClock::of(Some(t), None),
+            Some(VirtualClock::Shift(_))
+        ));
+    }
+
+    #[test]
+    fn test_frozen_deadline_starts_now() {
+        let clock = VirtualClock::Freeze(1000, 0);
+        let wait = 2 * i128::from(NANOS_PER_SEC);
+        let before = now_nanos();
+        let real = clock.real_deadline(1000 * i128::from(NANOS_PER_SEC) + wait);
+        assert!(real >= before + wait && real <= now_nanos() + wait);
     }
 
     #[test]
@@ -316,12 +390,11 @@ mod tests {
     }
 
     #[test]
-    fn test_adjust_arithmetic() {
-        // Realtime clock: vDSO adds offset, so absolute deadline is shifted.
-        // Un-shifting: adjusted = original - offset
-        let offset: i64 = -3600; // 1 hour in past
-        let shifted_deadline: i64 = 1700000000;
-        let adjusted = shifted_deadline - offset;
-        assert_eq!(adjusted, 1700003600);
+    fn test_shifted_deadline() {
+        let per_sec = i128::from(NANOS_PER_SEC);
+        assert_eq!(
+            VirtualClock::Shift(-3600).real_deadline(1_700_000_000 * per_sec),
+            1_700_003_600 * per_sec
+        );
     }
 }

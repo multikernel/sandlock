@@ -410,6 +410,9 @@ impl TryFrom<&Sandbox> for Confinement {
         if sandbox.time_start.is_some() {
             unsupported.push("time_start");
         }
+        if sandbox.time_freeze.is_some() {
+            unsupported.push("time_freeze");
+        }
         if sandbox.no_randomize_memory {
             unsupported.push("no_randomize_memory");
         }
@@ -822,6 +825,7 @@ pub struct Sandbox {
     // Reproducibility
     pub random_seed: Option<u64>,
     pub time_start: Option<SystemTime>,
+    pub time_freeze: Option<SystemTime>,
     pub no_randomize_memory: bool,
     pub no_huge_pages: bool,
     pub no_coredump: bool,
@@ -982,6 +986,7 @@ impl Clone for Sandbox {
             max_cpu: self.max_cpu,
             random_seed: self.random_seed,
             time_start: self.time_start,
+            time_freeze: self.time_freeze,
             no_randomize_memory: self.no_randomize_memory,
             no_huge_pages: self.no_huge_pages,
             no_coredump: self.no_coredump,
@@ -2779,9 +2784,13 @@ impl Sandbox {
         };
 
         if let Some(notif_fd) = notif_fd {
-            let time_offset = self.time_start.map(crate::time::calculate_time_offset);
-            if self.time_start.is_some() || self.random_seed.is_some() {
-                if let Err(e) = crate::vdso::patch(pid, time_offset, self.random_seed.is_some()) {
+            let time_offset = self
+                .time_start
+                .or(self.time_freeze)
+                .map(crate::time::calculate_time_offset);
+            let virtual_clock = crate::time::VirtualClock::of(self.time_start, self.time_freeze);
+            if virtual_clock.is_some() || self.random_seed.is_some() {
+                if let Err(e) = crate::vdso::patch(pid, virtual_clock, self.random_seed.is_some()) {
                     log::debug!(
                         "pre-exec vDSO patching failed (will retry after exec): {}",
                         e
@@ -2796,6 +2805,7 @@ impl Sandbox {
                 features,
                 notif_wait_killable,
                 time_offset: time_offset.unwrap_or(0),
+                virtual_clock,
                 num_cpus: self.num_cpus,
                 sysfs: crate::sysfs::SysView::new(
                     self.num_cpus,

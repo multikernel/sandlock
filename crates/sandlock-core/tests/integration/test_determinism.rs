@@ -85,11 +85,10 @@ async fn test_random_seed_different_seeds() {
     );
 }
 
-/// Test that time_start sets frozen time.
-/// The date command should show a year matching the frozen time.
+/// time_start moves the wall clock to the given instant.
 #[tokio::test]
-async fn test_time_start_frozen() {
-    // Freeze to 2000-06-15T00:00:00Z (mid-year avoids timezone boundary issues)
+async fn test_time_start_sets_the_year() {
+    // 2000-06-15T00:00:00Z: mid-year avoids timezone boundary issues.
     let y2k = SystemTime::UNIX_EPOCH + Duration::from_secs(961027200);
     let policy = Sandbox::builder()
         .fs_read("/usr")
@@ -539,16 +538,59 @@ async fn test_hostname_virtualization_resists_path_bypasses() {
 #[tokio::test]
 async fn test_time_start_absolute_deadlines() {
     let past = SystemTime::UNIX_EPOCH + Duration::from_secs(961027200);
-    let policy = Sandbox::builder()
+    assert_absolute_deadlines(clock_policy().time_start(past).build().unwrap()).await;
+}
+
+/// Under time_freeze a deadline is measured from the frozen instant, so the
+/// wait it asks for starts when the call is made.
+#[tokio::test]
+async fn test_time_freeze_absolute_deadlines() {
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(961027200);
+    assert_absolute_deadlines(clock_policy().time_freeze(past).build().unwrap()).await;
+}
+
+/// Under time_freeze every wall-clock read returns the frozen instant however
+/// long the sandbox runs, while the monotonic clock keeps moving.
+#[tokio::test]
+async fn test_time_freeze_holds_the_wall_clock() {
+    let frozen = SystemTime::UNIX_EPOCH + Duration::from_millis(961_027_200_250);
+    let mut policy = clock_policy().time_freeze(frozen).build().unwrap();
+    let script = "python3 -c '\
+import time
+a = time.time_ns(); m = time.monotonic()
+time.sleep(1.1)
+print(a, time.time_ns(), time.clock_gettime_ns(5), time.monotonic() - m > 1)
+' && date -u +%s.%N";
+    let result = policy.run(&["sh", "-c", script]).await.unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+    let out: Vec<&str> = result
+        .stdout_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        out,
+        [
+            "961027200250000000",
+            "961027200250000000",
+            "961027200250000000",
+            "True",
+            "961027200.250000000"
+        ]
+    );
+}
+
+fn clock_policy() -> sandlock_core::SandboxBuilder {
+    Sandbox::builder()
         .fs_read("/usr")
         .fs_read("/lib")
         .fs_read_if_exists("/lib64")
         .fs_read("/bin")
         .fs_read("/etc")
         .fs_read("/proc")
-        .time_start(past)
-        .build()
-        .unwrap();
+}
+
+async fn assert_absolute_deadlines(policy: Sandbox) {
     let script = r#"
 import ctypes, errno, os, signal, threading, time
 libc = ctypes.CDLL(None, use_errno=True)

@@ -4,6 +4,7 @@ use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
 use crate::error::SandlockError;
+use crate::time::VirtualClock;
 
 /// Find the base address and size of the vDSO mapping for a given process.
 pub(crate) fn find_vdso_range(pid: i32) -> io::Result<(u64, u64)> {
@@ -273,6 +274,97 @@ fn offset_stub_time(offset_secs: i64) -> Vec<u8> {
     stub
 }
 
+/// Like [`offset_stub_clock_gettime`], but the realtime clocks report the
+/// frozen instant: `movabs rcx, sec / mov [rsi], rcx / movabs rcx, nsec /
+/// mov [rsi+8], rcx` in place of the add.
+#[cfg(target_arch = "x86_64")]
+fn freeze_stub_clock_gettime(sec: i64, nsec: i64) -> Vec<u8> {
+    let mut stub = Vec::new();
+    stub.extend_from_slice(&[0x57, 0x56]); // push rdi, push rsi
+    stub.extend_from_slice(&[0xB8, 0xE4, 0x00, 0x00, 0x00]); // mov eax, 228
+    stub.extend_from_slice(&[0x0F, 0x05]); // syscall
+    stub.extend_from_slice(&[0x5E, 0x5F]); // pop rsi, pop rdi
+    stub.extend_from_slice(&[0x83, 0xFF, 0x00]); // cmp edi, 0 (CLOCK_REALTIME)
+    stub.extend_from_slice(&[0x74, 0x05]); // je +5 -> store
+    stub.extend_from_slice(&[0x83, 0xFF, 0x05]); // cmp edi, 5 (CLOCK_REALTIME_COARSE)
+    stub.extend_from_slice(&[0x75, 0x1B]); // jne +27 -> ret
+    stub.extend_from_slice(&[0x48, 0xB9]); // movabs rcx, sec
+    stub.extend_from_slice(&sec.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x89, 0x0E]); // mov [rsi], rcx
+    stub.extend_from_slice(&[0x48, 0xB9]); // movabs rcx, nsec
+    stub.extend_from_slice(&nsec.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x89, 0x4E, 0x08]); // mov [rsi+8], rcx
+    stub.push(0xC3); // ret
+    stub
+}
+
+#[cfg(target_arch = "x86_64")]
+fn freeze_stub_gettimeofday(sec: i64, usec: i64) -> Vec<u8> {
+    let mut stub = Vec::new();
+    stub.extend_from_slice(&[0x57, 0x56]); // push rdi, push rsi
+    stub.extend_from_slice(&[0xB8, 0x60, 0x00, 0x00, 0x00]); // mov eax, 96
+    stub.extend_from_slice(&[0x0F, 0x05]); // syscall
+    stub.extend_from_slice(&[0x5E, 0x5F]); // pop rsi, pop rdi
+    stub.extend_from_slice(&[0x48, 0x85, 0xFF]); // test rdi, rdi (timeval* == NULL?)
+    stub.extend_from_slice(&[0x74, 0x1B]); // je +27 -> ret
+    stub.extend_from_slice(&[0x48, 0xB9]); // movabs rcx, sec
+    stub.extend_from_slice(&sec.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x89, 0x0F]); // mov [rdi], rcx
+    stub.extend_from_slice(&[0x48, 0xB9]); // movabs rcx, usec
+    stub.extend_from_slice(&usec.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x89, 0x4F, 0x08]); // mov [rdi+8], rcx
+    stub.push(0xC3); // ret
+    stub
+}
+
+#[cfg(target_arch = "x86_64")]
+fn freeze_stub_time(sec: i64) -> Vec<u8> {
+    let mut stub = Vec::new();
+    stub.extend_from_slice(&[0xB8, 0xC9, 0x00, 0x00, 0x00]); // mov eax, 201
+    stub.extend_from_slice(&[0x0F, 0x05]); // syscall
+    stub.extend_from_slice(&[0x48, 0xB8]); // movabs rax, sec
+    stub.extend_from_slice(&sec.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x85, 0xFF]); // test rdi, rdi (tloc == NULL?)
+    stub.extend_from_slice(&[0x74, 0x03]); // je +3 -> ret
+    stub.extend_from_slice(&[0x48, 0x89, 0x07]); // mov [rdi], rax
+    stub.push(0xC3); // ret
+    stub
+}
+
+#[cfg(target_arch = "aarch64")]
+fn freeze_stub_clock_gettime(sec: i64, nsec: i64) -> Vec<u8> {
+    let mut stub = Vec::new();
+    push_insn(&mut stub, 0xAA00_03E9); // mov x9, x0 (clock id)
+    push_insn(&mut stub, 0xAA01_03EA); // mov x10, x1 (timespec*)
+    push_insn(&mut stub, movz_x(8, libc::SYS_clock_gettime as u16, 0));
+    push_insn(&mut stub, 0xD400_0001); // svc #0
+    push_insn(&mut stub, 0x7100_013F); // cmp w9, #0 (CLOCK_REALTIME)
+    push_insn(&mut stub, 0x5400_0060); // b.eq +3 instructions
+    push_insn(&mut stub, 0x7100_153F); // cmp w9, #5 (CLOCK_REALTIME_COARSE)
+    push_insn(&mut stub, 0x5400_0161); // b.ne +11 instructions, to ret
+    load_imm64(&mut stub, 11, sec as u64);
+    push_insn(&mut stub, 0xF900_014B); // str x11, [x10]
+    load_imm64(&mut stub, 11, nsec as u64);
+    push_insn(&mut stub, 0xF900_054B); // str x11, [x10, #8]
+    push_insn(&mut stub, 0xD65F_03C0); // ret
+    stub
+}
+
+#[cfg(target_arch = "aarch64")]
+fn freeze_stub_gettimeofday(sec: i64, usec: i64) -> Vec<u8> {
+    let mut stub = Vec::new();
+    push_insn(&mut stub, 0xAA00_03EA); // mov x10, x0 (timeval*)
+    push_insn(&mut stub, movz_x(8, libc::SYS_gettimeofday as u16, 0));
+    push_insn(&mut stub, 0xD400_0001); // svc #0
+    push_insn(&mut stub, 0xB400_016A); // cbz x10, +11 instructions, to ret
+    load_imm64(&mut stub, 11, sec as u64);
+    push_insn(&mut stub, 0xF900_014B); // str x11, [x10]
+    load_imm64(&mut stub, 11, usec as u64);
+    push_insn(&mut stub, 0xF900_054B); // str x11, [x10, #8]
+    push_insn(&mut stub, 0xD65F_03C0); // ret
+    stub
+}
+
 #[cfg(target_arch = "aarch64")]
 fn offset_stub_gettimeofday(offset_secs: i64) -> Vec<u8> {
     let mut stub = Vec::new();
@@ -524,6 +616,76 @@ fn offset_stub_gettimeofday(offset_secs: i64) -> Vec<u8> {
     stub
 }
 
+/// clock_gettime(clockid=a0, timespec*=a1): run the real syscall, then store
+/// the frozen instant for CLOCK_REALTIME (0) and CLOCK_REALTIME_COARSE (5).
+/// The seconds and nanoseconds follow the code as two 64-bit data words.
+#[cfg(target_arch = "riscv64")]
+fn freeze_stub_clock_gettime(sec: i64, nsec: i64) -> Vec<u8> {
+    use rv::*;
+    const DOFF: i32 = 48; // bytes from the `auipc` to the embedded data
+    let nr = libc::SYS_clock_gettime as i32;
+    let insns: [u32; 19] = [
+        mv(T0, A0),
+        mv(T4, A1),
+        addi(A7, X0, nr),
+        ECALL,
+        beq(T0, X0, 12), // CLOCK_REALTIME -> store
+        addi(T1, X0, 5),
+        bne(T0, T1, 48), // not CLOCK_REALTIME_COARSE -> ret
+        auipc(T2, 0),
+        lwu(T5, T2, DOFF),
+        lw(T6, T2, DOFF + 4),
+        slli(T6, T6, 32),
+        or(T3, T5, T6),
+        sd(T3, T4, 0), // tv_sec
+        lwu(T5, T2, DOFF + 8),
+        lw(T6, T2, DOFF + 12),
+        slli(T6, T6, 32),
+        or(T3, T5, T6),
+        sd(T3, T4, 8), // tv_nsec
+        RET,
+    ];
+    let mut stub = Vec::with_capacity(insns.len() * 4 + 16);
+    for insn in insns {
+        push_insn(&mut stub, insn);
+    }
+    stub.extend_from_slice(&sec.to_le_bytes());
+    stub.extend_from_slice(&nsec.to_le_bytes());
+    stub
+}
+
+#[cfg(target_arch = "riscv64")]
+fn freeze_stub_gettimeofday(sec: i64, usec: i64) -> Vec<u8> {
+    use rv::*;
+    const DOFF: i32 = 48;
+    let nr = libc::SYS_gettimeofday as i32;
+    let insns: [u32; 16] = [
+        mv(T4, A0),
+        addi(A7, X0, nr),
+        ECALL,
+        beq(T4, X0, 48), // timeval == NULL -> ret
+        auipc(T2, 0),
+        lwu(T5, T2, DOFF),
+        lw(T6, T2, DOFF + 4),
+        slli(T6, T6, 32),
+        or(T3, T5, T6),
+        sd(T3, T4, 0), // tv_sec
+        lwu(T5, T2, DOFF + 8),
+        lw(T6, T2, DOFF + 12),
+        slli(T6, T6, 32),
+        or(T3, T5, T6),
+        sd(T3, T4, 8), // tv_usec
+        RET,
+    ];
+    let mut stub = Vec::with_capacity(insns.len() * 4 + 16);
+    for insn in insns {
+        push_insn(&mut stub, insn);
+    }
+    stub.extend_from_slice(&sec.to_le_bytes());
+    stub.extend_from_slice(&usec.to_le_bytes());
+    stub
+}
+
 #[cfg(target_arch = "riscv64")]
 fn vdso_targets() -> Vec<(&'static str, &'static str, u32)> {
     vec![
@@ -541,11 +703,11 @@ fn vdso_targets() -> Vec<(&'static str, &'static str, u32)> {
 }
 
 /// Patch the vDSO of a target process to force real syscalls (interceptable by seccomp).
-/// If `time_offset_secs` is provided, the clock_gettime, gettimeofday and (on
-/// x86_64) time stubs will add the offset to the returned time.
+/// With a `clock`, the clock_gettime, gettimeofday and (on x86_64) time stubs
+/// shift or freeze the wall clock they return.
 pub(crate) fn patch(
     pid: i32,
-    time_offset_secs: Option<i64>,
+    clock: Option<VirtualClock>,
     _patch_for_random: bool,
 ) -> Result<(), SandlockError> {
     let (base, mapping_size) = find_vdso_range(pid)
@@ -580,11 +742,19 @@ pub(crate) fn patch(
     for (name, alt_name, syscall_nr) in vdso_targets() {
         if let Some(&(offset, _size)) = symbols.get(name).or_else(|| symbols.get(alt_name)) {
             let entry_addr = base + offset;
-            let stub = match (time_offset_secs, name) {
-                (Some(off), "clock_gettime") => offset_stub_clock_gettime(off),
-                (Some(off), "gettimeofday") => offset_stub_gettimeofday(off),
+            let stub = match (clock, name) {
+                (Some(VirtualClock::Shift(off)), "clock_gettime") => offset_stub_clock_gettime(off),
+                (Some(VirtualClock::Shift(off)), "gettimeofday") => offset_stub_gettimeofday(off),
                 #[cfg(target_arch = "x86_64")]
-                (Some(off), "time") => offset_stub_time(off),
+                (Some(VirtualClock::Shift(off)), "time") => offset_stub_time(off),
+                (Some(VirtualClock::Freeze(sec, nsec)), "clock_gettime") => {
+                    freeze_stub_clock_gettime(sec, nsec)
+                }
+                (Some(VirtualClock::Freeze(sec, nsec)), "gettimeofday") => {
+                    freeze_stub_gettimeofday(sec, nsec / 1000)
+                }
+                #[cfg(target_arch = "x86_64")]
+                (Some(VirtualClock::Freeze(sec, _)), "time") => freeze_stub_time(sec),
                 _ => simple_stub(syscall_nr),
             };
 
@@ -943,6 +1113,81 @@ mod tests {
         unsafe {
             libc::munmap(page, EXEC_PAGE);
         }
+    }
+
+    /// Execute the frozen `clock_gettime` and `gettimeofday` stubs: the
+    /// realtime clock and a non-NULL timeval read exactly the frozen instant,
+    /// CLOCK_MONOTONIC stays real, and a NULL timeval takes the NULL branch.
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+    fn freeze_stubs_execute_and_report_the_frozen_instant() {
+        const SEC: i64 = 961_027_200;
+        const NSEC: i64 = 123_456_789;
+        let cg = map_executable(&freeze_stub_clock_gettime(SEC, NSEC));
+        let cg_fn: extern "C" fn(libc::clockid_t, *mut libc::timespec) -> libc::c_int =
+            unsafe { std::mem::transmute(cg) };
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        for clock in [libc::CLOCK_REALTIME, libc::CLOCK_REALTIME_COARSE] {
+            assert_eq!(cg_fn(clock, &mut ts), 0);
+            assert_eq!((ts.tv_sec, ts.tv_nsec), (SEC, NSEC), "clock {clock}");
+        }
+        let mut mono = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) },
+            0
+        );
+        assert_eq!(cg_fn(libc::CLOCK_MONOTONIC, &mut ts), 0);
+        assert!((ts.tv_sec - mono.tv_sec).abs() <= 2, "monotonic stays real");
+
+        let gtod = map_executable(&freeze_stub_gettimeofday(SEC, NSEC / 1000));
+        let gtod_fn: extern "C" fn(*mut libc::timeval, *mut libc::c_void) -> libc::c_int =
+            unsafe { std::mem::transmute(gtod) };
+        let mut tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        assert_eq!(gtod_fn(&mut tv, std::ptr::null_mut()), 0);
+        assert_eq!((tv.tv_sec, tv.tv_usec), (SEC, NSEC / 1000));
+        assert_eq!(gtod_fn(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+
+        unsafe {
+            libc::munmap(cg, EXEC_PAGE);
+            libc::munmap(gtod, EXEC_PAGE);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn freeze_stub_time_executes_and_reports_the_frozen_second() {
+        const SEC: i64 = 961_027_200;
+        let page = map_executable(&freeze_stub_time(SEC));
+        let stub_fn: extern "C" fn(*mut libc::time_t) -> libc::time_t =
+            unsafe { std::mem::transmute(page) };
+        let mut stored: libc::time_t = 0;
+        assert_eq!(stub_fn(&mut stored), SEC);
+        assert_eq!(stored, SEC);
+        assert_eq!(stub_fn(std::ptr::null_mut()), SEC);
+        unsafe {
+            libc::munmap(page, EXEC_PAGE);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn test_freeze_stub_layout() {
+        let cg = freeze_stub_clock_gettime(961_027_200, 5);
+        // 8 setup instructions, two 4-instruction loads with a store each, ret.
+        assert_eq!(cg.len(), 19 * 4);
+        assert_eq!(&cg[72..76], &0xD65F_03C0u32.to_le_bytes(), "ret");
+        let gtod = freeze_stub_gettimeofday(961_027_200, 5);
+        assert_eq!(gtod.len(), 15 * 4);
+        assert_eq!(&gtod[56..60], &0xD65F_03C0u32.to_le_bytes(), "ret");
     }
 
     #[test]

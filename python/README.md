@@ -260,6 +260,7 @@ Sandlock always applies its default syscall blocklist.
 |-----------|------|---------|-------------|
 | `random_seed` | `int \| None` | `None` | Seed for deterministic getrandom() |
 | `time_start` | `datetime \| str \| None` | `None` | Start time for time virtualization: RFC 3339 with an offset, or an aware `datetime` |
+| `time_freeze` | `datetime \| str \| None` | `None` | Frozen wall clock: every read returns this instant for the whole run. Exclusive with `time_start` |
 | `no_randomize_memory` | `bool` | `False` | Disable ASLR |
 | `no_huge_pages` | `bool` | `False` | Disable Transparent Huge Pages |
 | `deterministic_dirs` | `bool` | `False` | Return directory entries in a fixed, host-independent order |

@@ -143,6 +143,9 @@ pub struct SandboxBuilder {
     #[cfg_attr(feature = "cli", clap(skip))]
     pub time_start: Option<SystemTime>,
 
+    #[cfg_attr(feature = "cli", clap(skip))]
+    pub time_freeze: Option<SystemTime>,
+
     #[cfg_attr(feature = "cli", arg(long = "no-randomize-memory"))]
     pub no_randomize_memory: bool,
 
@@ -304,6 +307,7 @@ impl Default for SandboxBuilder {
             max_cpu: None,
             random_seed: None,
             time_start: None,
+            time_freeze: None,
             no_randomize_memory: false,
             no_huge_pages: false,
             no_coredump: false,
@@ -372,6 +376,7 @@ impl Clone for SandboxBuilder {
             max_cpu: self.max_cpu,
             random_seed: self.random_seed,
             time_start: self.time_start,
+            time_freeze: self.time_freeze,
             no_randomize_memory: self.no_randomize_memory,
             no_huge_pages: self.no_huge_pages,
             no_coredump: self.no_coredump,
@@ -705,6 +710,21 @@ impl SandboxBuilder {
         }
     }
 
+    /// Stop the sandbox's wall clock at `t`: every read returns it, however
+    /// long the run takes. Monotonic clocks and sleeps keep real time.
+    pub fn time_freeze(mut self, t: SystemTime) -> Self {
+        self.time_freeze = Some(t);
+        self
+    }
+
+    /// [`time_freeze`](Self::time_freeze) from an RFC 3339 instant.
+    pub fn time_freeze_spec(self, spec: &str) -> Self {
+        match super::parse_timestamp("time_freeze", spec) {
+            Ok(t) => self.time_freeze(t),
+            Err(e) => self.reject(detail(e)),
+        }
+    }
+
     fn reject(mut self, msg: String) -> Self {
         self.rejected.get_or_insert(msg);
         self
@@ -944,6 +964,11 @@ impl SandboxBuilder {
             return Err(SandboxError::Invalid(msg));
         }
         self.uname.validate().map_err(SandboxError::Invalid)?;
+        if self.time_start.is_some() && self.time_freeze.is_some() {
+            return Err(SandboxError::Invalid(
+                "time_start and time_freeze are mutually exclusive".into(),
+            ));
+        }
         validate_syscall_names(&self.extra_deny_syscalls)?;
         validate_allow_groups(&self.extra_allow_syscalls)?;
         validate_allow_deny_disjoint(&self.extra_allow_syscalls, &self.extra_deny_syscalls)?;
@@ -1286,6 +1311,7 @@ impl SandboxBuilder {
             max_cpu: self.max_cpu,
             random_seed: self.random_seed,
             time_start: self.time_start,
+            time_freeze: self.time_freeze,
             no_randomize_memory: self.no_randomize_memory,
             no_huge_pages: self.no_huge_pages,
             no_coredump: self.no_coredump,
@@ -1454,6 +1480,10 @@ mod tests {
                 super::SandboxBuilder::default().time_start_spec("1767225600"),
                 "time_start",
             ),
+            (
+                super::SandboxBuilder::default().time_freeze_spec("1767225600"),
+                "time_freeze",
+            ),
         ] {
             let msg = b.build().expect_err("must not build").to_string();
             assert!(
@@ -1461,6 +1491,16 @@ mod tests {
                 "got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn time_start_and_time_freeze_are_exclusive() {
+        let err = super::SandboxBuilder::default()
+            .time_start_spec("2025-01-01T00:00:00Z")
+            .time_freeze_spec("2025-01-01T00:00:00Z")
+            .build()
+            .expect_err("both clocks must not build");
+        assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
     }
 
     #[test]

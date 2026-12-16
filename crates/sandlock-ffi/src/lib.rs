@@ -786,6 +786,29 @@ pub unsafe extern "C" fn sandlock_sandbox_builder_time_start(
     Box::into_raw(Box::new(builder.time_start_spec(&timestamp)))
 }
 
+/// Stop the wall clock at `timestamp`, RFC 3339 with an offset. Exclusive
+/// with `sandlock_sandbox_builder_time_start`. A value that does not parse
+/// fails the build with the reason; null returns null.
+///
+/// # Safety
+/// `b` must be a valid builder pointer; `timestamp` a NUL-terminated string
+/// or null.
+#[no_mangle]
+pub unsafe extern "C" fn sandlock_sandbox_builder_time_freeze(
+    b: *mut SandboxBuilder,
+    timestamp: *const c_char,
+) -> *mut SandboxBuilder {
+    if b.is_null() {
+        return b;
+    }
+    let builder = *Box::from_raw(b);
+    if timestamp.is_null() {
+        return ptr::null_mut();
+    }
+    let timestamp = CStr::from_ptr(timestamp).to_string_lossy();
+    Box::into_raw(Box::new(builder.time_freeze_spec(&timestamp)))
+}
+
 /// # Safety
 /// `b` must be a valid builder pointer. `names` is a comma-separated NUL-terminated string.
 #[no_mangle]

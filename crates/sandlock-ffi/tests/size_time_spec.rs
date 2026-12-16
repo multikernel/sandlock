@@ -7,7 +7,8 @@ use std::ptr;
 use sandlock_core::sandbox::{ByteSize, SandboxBuilder};
 use sandlock_ffi::{
     sandlock_sandbox_build, sandlock_sandbox_builder_max_disk, sandlock_sandbox_builder_max_memory,
-    sandlock_sandbox_builder_new, sandlock_sandbox_builder_time_start, sandlock_string_free,
+    sandlock_sandbox_builder_new, sandlock_sandbox_builder_time_freeze,
+    sandlock_sandbox_builder_time_start, sandlock_string_free,
 };
 
 type Setter = unsafe extern "C" fn(*mut SandboxBuilder, *const libc::c_char) -> *mut SandboxBuilder;
@@ -48,7 +49,7 @@ fn setters_take_the_core_spellings() {
 
 #[test]
 fn refused_values_report_the_core_reason() {
-    let cases: [(Setter, &str, &str); 4] = [
+    let cases: [(Setter, &str, &str); 5] = [
         (sandlock_sandbox_builder_max_memory, "1.5G", "max_memory"),
         (sandlock_sandbox_builder_max_memory, "1T", "max_memory"),
         (sandlock_sandbox_builder_max_disk, "lots", "max_disk"),
@@ -56,6 +57,11 @@ fn refused_values_report_the_core_reason() {
             sandlock_sandbox_builder_time_start,
             "1767225600",
             "time_start",
+        ),
+        (
+            sandlock_sandbox_builder_time_freeze,
+            "1767225600",
+            "time_freeze",
         ),
     ];
     for (setter, value, knob) in cases {
@@ -66,10 +72,11 @@ fn refused_values_report_the_core_reason() {
 
 #[test]
 fn null_value_fails_the_build() {
-    let setters: [Setter; 3] = [
+    let setters: [Setter; 4] = [
         sandlock_sandbox_builder_max_memory,
         sandlock_sandbox_builder_max_disk,
         sandlock_sandbox_builder_time_start,
+        sandlock_sandbox_builder_time_freeze,
     ];
     for setter in setters {
         let b = unsafe { setter(sandlock_sandbox_builder_new(), ptr::null()) };

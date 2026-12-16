@@ -158,7 +158,7 @@ pub(crate) fn virtual_file(path: &str, policy: &NotifPolicy) -> Option<VirtualFi
     let uname = &policy.uname;
     Some(match canon_proc_namespace(path).as_ref() {
         "/proc/cpuinfo" if policy.num_cpus.is_some() => VirtualFile::CpuInfo,
-        "/proc/stat" if policy.num_cpus.is_some() || policy.features.time_start => {
+        "/proc/stat" if policy.num_cpus.is_some() || policy.features.virtual_time => {
             VirtualFile::Stat
         }
         "/proc/meminfo" if policy.max_memory_bytes > 0 => VirtualFile::MemInfo,

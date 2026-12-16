@@ -27,6 +27,7 @@ type resolvedProfile struct {
 	Workdir            string            `json:"workdir"`
 	RandomSeed         *uint64           `json:"random_seed"`
 	TimeStart          string            `json:"time_start"`
+	TimeFreeze         string            `json:"time_freeze"`
 	DeterministicDirs  bool              `json:"deterministic_dirs"`
 	NoRandomizeMemory  bool              `json:"no_randomize_memory"`
 	Env                map[string]string `json:"env"`
@@ -114,7 +115,7 @@ func ParseProfile(toml string) (*Sandbox, error) {
 		MaxCPU: r.MaxCPU, MaxOpenFiles: r.MaxOpenFiles, CPUCores: r.CPUCores,
 		NumCPUs: r.NumCPUs, GPUDevices: r.GPUDevices,
 		ExtraAllowSyscalls: r.ExtraAllowSyscalls, ExtraDenySyscalls: r.ExtraDenySyscalls,
-		RandomSeed: r.RandomSeed, TimeStart: r.TimeStart,
+		RandomSeed: r.RandomSeed, TimeStart: r.TimeStart, TimeFreeze: r.TimeFreeze,
 		NoRandomizeMemory: r.NoRandomizeMemory, NoHugePages: r.NoHugePages,
 		DeterministicDirs: r.DeterministicDirs,
 		CleanEnv:          r.CleanEnv, Env: r.Env, Uname: r.Uname,

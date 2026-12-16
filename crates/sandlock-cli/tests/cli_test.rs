@@ -259,6 +259,42 @@ fn test_time_start_fakes_year() {
 }
 
 #[test]
+fn test_time_freeze_holds_the_clock() {
+    let output = sandlock_bin()
+        .args(args_for_host(&[
+            "run",
+            "-r",
+            "/usr",
+            "-r",
+            "/lib",
+            "-r",
+            "/lib64",
+            "-r",
+            "/bin",
+            "-r",
+            "/etc",
+            "--time-freeze",
+            "2000-06-15T00:00:00Z",
+            "--",
+            "sh",
+            "-c",
+            "date +%s; sleep 1.2; date +%s",
+        ]))
+        .output()
+        .expect("failed to run sandlock with --time-freeze");
+    assert!(
+        output.status.success(),
+        "sandlock exited with failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.split_whitespace().collect::<Vec<_>>(),
+        ["961027200"; 2]
+    );
+}
+
+#[test]
 fn test_no_supervisor_echo() {
     let output = sandlock_bin()
         .args(args_for_host(&[

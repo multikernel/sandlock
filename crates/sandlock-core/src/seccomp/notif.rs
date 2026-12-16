@@ -1394,7 +1394,9 @@ pub struct NotifPolicy {
     /// The child's listener holds a received notification's caller until it
     /// is answered (`WAIT_KILLABLE_RECV`); the exec freeze relies on that.
     pub notif_wait_killable: bool,
+    /// Seconds from real to virtual time at launch, for /proc/stat's btime.
     pub time_offset: i64,
+    pub(crate) virtual_clock: Option<crate::time::VirtualClock>,
     pub num_cpus: Option<u32>,
     pub(crate) sysfs: crate::sysfs::SysView,
     pub chroot_root: Option<std::path::PathBuf>,
@@ -2190,12 +2192,7 @@ fn maybe_patch_vdso(pid: i32, procfs: &mut super::state::ProcfsState, policy: &N
     if base == procfs.vdso_patched_addr {
         return; // already patched this vDSO
     }
-    let time_offset = if policy.features.time_start {
-        Some(policy.time_offset)
-    } else {
-        None
-    };
-    if crate::vdso::patch(pid, time_offset, policy.features.random_seed).is_ok() {
+    if crate::vdso::patch(pid, policy.virtual_clock, policy.features.random_seed).is_ok() {
         procfs.vdso_patched_addr = base;
     }
 }
@@ -3012,7 +3009,7 @@ async fn handle_notification(
     crate::resource::register_child_if_new(ctx, notif.pid as i32).await;
 
     // Re-patch vDSO if needed (exec replaces it with a fresh copy).
-    if policy.features.time_start || policy.features.random_seed {
+    if policy.features.virtual_time || policy.features.random_seed {
         let mut pfs = ctx.procfs.lock().await;
         maybe_patch_vdso(notif.pid as i32, &mut pfs, policy);
     }

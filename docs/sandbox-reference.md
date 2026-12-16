@@ -26,7 +26,7 @@ sandbox = Sandbox(
     fs_storage=None, workdir=None,
 
     # [determinism]
-    random_seed=None, time_start=None,
+    random_seed=None, time_start=None, time_freeze=None,
     deterministic_dirs=False, no_randomize_memory=False,
 
     # [program]  (process knobs only; exec/args are arguments to .run/.cmd)
@@ -240,8 +240,19 @@ Knobs that pin sources of non-determinism in the child process.
 | ----------------------- | --------------------- | --------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
 | `random_seed`           | `random_seed`         | `int \| None`         | `None`  | Seed for deterministic `getrandom()`. Identical seeds yield identical byte streams.                          |
 | `time_start`            | `time_start`          | `datetime \| str \| None`| `None` | Start time as an RFC 3339 string with an offset, or an aware `datetime`. Time advances at real speed from the given instant. |
+| `time_freeze`           | `time_freeze`         | `datetime \| str \| None`| `None` | Frozen wall clock, in the same formats: every `clock_gettime`, `gettimeofday` and `time` read returns this instant for the whole run, so timestamps a build embeds do not depend on how long it took. Exclusive with `time_start`. |
 | `deterministic_dirs`    | `deterministic_dirs`  | `bool`                | `False` | Return `readdir()` entries in a fixed order (stable across runs and hosts, not alphabetical) so that `ls -f`, `glob`, and `os.listdir` do not depend on filesystem internals. |
 | `no_randomize_memory`   | `no_randomize_memory` | `bool`                | `False` | Disable ASLR via `personality(ADDR_NO_RANDOMIZE)`.                                                           |
+
+Both clock knobs move only the realtime clocks. The monotonic and CPU-time
+clocks, `sleep`, and relative timeouts keep real time, so a program under
+`time_freeze` still sleeps and times out normally. An absolute realtime
+deadline passed to `clock_nanosleep`, `timerfd_settime` or `timer_settime`
+is converted: under `time_freeze` it becomes a wait of the same length from
+the call. Absolute realtime waits inside `futex` (for example
+`pthread_cond_timedwait` on the default clock) are not converted, so with
+an instant in the past they time out at once. File timestamps written by
+the kernel keep real time.
 
 ## `[program]`
 

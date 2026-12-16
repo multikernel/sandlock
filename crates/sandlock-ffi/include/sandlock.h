@@ -732,6 +732,18 @@ sandlock_builder_t *sandlock_sandbox_builder_time_start(sandlock_builder_t *b,
                                                         const char *timestamp);
 
 /**
+ * Stop the wall clock at `timestamp`, RFC 3339 with an offset. Exclusive
+ * with `sandlock_sandbox_builder_time_start`. A value that does not parse
+ * fails the build with the reason; null returns null.
+ *
+ * # Safety
+ * `b` must be a valid builder pointer; `timestamp` a NUL-terminated string
+ * or null.
+ */
+sandlock_builder_t *sandlock_sandbox_builder_time_freeze(sandlock_builder_t *b,
+                                                         const char *timestamp);
+
+/**
  * # Safety
  * `b` must be a valid builder pointer. `names` is a comma-separated NUL-terminated string.
  */

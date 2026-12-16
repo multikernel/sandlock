@@ -460,6 +460,12 @@ class Sandbox:
     Accepts an RFC 3339 string with an offset (``'2000-01-01T00:00:00Z'``)
     or an aware datetime. Time ticks at real speed from the given point."""
 
+    time_freeze: datetime | str | None = None
+    """Stop the wall clock at this instant for the whole run: every
+    clock_gettime(), gettimeofday() and time() returns it, however long the
+    sandbox runs. Monotonic clocks and sleeps keep real time. Same formats
+    as ``time_start``, and exclusive with it."""
+
     no_randomize_memory: bool = False
     """Disable Address Space Layout Randomization (ASLR) inside the sandbox.
     When set, stack, heap, mmap, and shared library addresses are

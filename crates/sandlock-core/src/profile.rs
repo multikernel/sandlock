@@ -69,6 +69,9 @@ pub struct DeterminismSection {
     /// RFC3339 timestamp string. Maps to `Sandbox::time_start`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_start: Option<String>,
+    /// RFC3339 timestamp string. Maps to `Sandbox::time_freeze`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_freeze: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub deterministic_dirs: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -270,6 +273,8 @@ pub struct ResolvedProfile {
     pub random_seed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_freeze: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub deterministic_dirs: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -422,6 +427,7 @@ pub fn resolve(input: ProfileInput) -> Result<ResolvedProfile, SandlockError> {
 
         random_seed: d.random_seed,
         time_start: d.time_start,
+        time_freeze: d.time_freeze,
         deterministic_dirs: d.deterministic_dirs,
         no_randomize_memory: d.no_randomize_memory,
 
@@ -500,6 +506,11 @@ impl ResolvedProfile {
             let t = crate::sandbox::parse_timestamp("[determinism].time_start", s)
                 .map_err(SandlockError::Sandbox)?;
             b = b.time_start(t);
+        }
+        if let Some(s) = self.time_freeze.as_deref() {
+            let t = crate::sandbox::parse_timestamp("[determinism].time_freeze", s)
+                .map_err(SandlockError::Sandbox)?;
+            b = b.time_freeze(t);
         }
         if self.deterministic_dirs {
             b = b.deterministic_dirs(true);
@@ -832,6 +843,7 @@ pub fn sandbox_to_profile(s: &Sandbox, extra_denied: &[String]) -> ProfileInput 
         determinism: DeterminismSection {
             random_seed: s.random_seed,
             time_start: s.time_start.and_then(crate::sandbox::format_timestamp),
+            time_freeze: s.time_freeze.and_then(crate::sandbox::format_timestamp),
             deterministic_dirs: s.deterministic_dirs,
             no_randomize_memory: s.no_randomize_memory,
         },
@@ -1389,6 +1401,26 @@ mod tests {
             let rendered = sandbox_to_profile(&policy, &[]);
             assert_eq!(rendered.determinism.time_start.as_deref(), Some(stamp));
         }
+    }
+
+    #[test]
+    fn profile_time_freeze_round_trips() {
+        let toml = "[program]\nexec = \"/bin/true\"\n[determinism]\ntime_freeze = \"2025-01-01T00:00:00Z\"\n";
+        let (policy, _spec) = parse_profile(toml).unwrap();
+        assert!(policy.time_start.is_none());
+        let rendered = sandbox_to_profile(&policy, &[]);
+        assert_eq!(
+            rendered.determinism.time_freeze.as_deref(),
+            Some("2025-01-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn profile_with_both_clocks_is_error() {
+        let toml = "[program]\nexec = \"/bin/true\"\n[determinism]\n\
+                    time_start = \"2025-01-01T00:00:00Z\"\ntime_freeze = \"2025-01-01T00:00:00Z\"\n";
+        let msg = format!("{}", parse_profile(toml).unwrap_err());
+        assert!(msg.contains("mutually exclusive"), "got: {msg}");
     }
 
     #[test]
