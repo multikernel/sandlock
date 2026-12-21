@@ -2180,22 +2180,22 @@ fn send_response(fd: RawFd, id: u64, action: NotifAction) -> io::Result<()> {
 // vDSO re-patching after exec
 // ============================================================
 
-/// Re-patch the vDSO if the base address changed (e.g. after exec replaces it).
+/// Patch the vDSO unless it already is, since exec replaces it with a fresh one.
 fn maybe_patch_vdso(pid: i32, procfs: &mut super::state::ProcfsState, policy: &NotifPolicy) {
-    let base = match crate::vdso::find_vdso_base(pid) {
-        Ok(addr) => addr,
-        Err(_) => return,
-    };
-    if base == procfs.vdso_patched_addr {
-        return; // already patched this vDSO
+    if procfs
+        .vdso_mark
+        .as_ref()
+        .is_some_and(|mark| mark.is_present(pid))
+    {
+        return;
     }
     let time_offset = if policy.features.time_start {
         Some(policy.time_offset)
     } else {
         None
     };
-    if crate::vdso::patch(pid, time_offset, policy.features.random_seed).is_ok() {
-        procfs.vdso_patched_addr = base;
+    if let Ok(Some(mark)) = crate::vdso::patch(pid, time_offset, policy.features.random_seed) {
+        procfs.vdso_mark = Some(mark);
     }
 }
 

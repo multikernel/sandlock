@@ -52,8 +52,8 @@ impl ResourceState {
 /// virtualization state.
 pub struct ProcfsState {
     pub created_at: std::time::Duration,
-    /// Base address of the last vDSO we patched (0 = not yet patched).
-    pub vdso_patched_addr: u64,
+    /// Tells a patched vDSO from the fresh one an exec maps.
+    pub(crate) vdso_mark: Option<crate::vdso::PatchMark>,
 }
 
 impl ProcfsState {
@@ -62,7 +62,7 @@ impl ProcfsState {
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default(),
-            vdso_patched_addr: 0,
+            vdso_mark: None,
         }
     }
 }

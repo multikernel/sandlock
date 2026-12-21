@@ -35,6 +35,22 @@ pub(crate) fn find_vdso_range(pid: i32) -> io::Result<(u64, u64)> {
     ))
 }
 
+/// The last write a complete [`patch`] made, at its offset in the vDSO.
+/// An address cannot stand in for it: without ASLR every exec maps a fresh
+/// vDSO at the same one.
+pub(crate) struct PatchMark {
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+impl PatchMark {
+    pub(crate) fn is_present(&self, pid: i32) -> bool {
+        find_vdso_base(pid)
+            .and_then(|base| read_proc_mem(pid, base + self.offset, self.bytes.len()))
+            .is_ok_and(|bytes| bytes == self.bytes)
+    }
+}
+
 /// Find the base address of the vDSO mapping for a given process.
 pub(crate) fn find_vdso_base(pid: i32) -> io::Result<u64> {
     find_vdso_range(pid).map(|(base, _)| base)
@@ -547,7 +563,7 @@ pub(crate) fn patch(
     pid: i32,
     time_offset_secs: Option<i64>,
     _patch_for_random: bool,
-) -> Result<(), SandlockError> {
+) -> Result<Option<PatchMark>, SandlockError> {
     let (base, mapping_size) = find_vdso_range(pid)
         .map_err(|e| SandlockError::MemoryProtect(format!("failed to find vDSO range: {}", e)))?;
 
@@ -577,6 +593,7 @@ pub(crate) fn patch(
     #[cfg(target_arch = "x86_64")]
     let mut tramp_offset = vdso_tramp_start(&vdso_bytes);
 
+    let mut mark = None;
     for (name, alt_name, syscall_nr) in vdso_targets() {
         if let Some(&(offset, _size)) = symbols.get(name).or_else(|| symbols.get(alt_name)) {
             let entry_addr = base + offset;
@@ -624,6 +641,10 @@ pub(crate) fn patch(
                             name, addr, e
                         ))
                     })?;
+                    mark = Some(PatchMark {
+                        offset: addr - base,
+                        bytes,
+                    });
                 }
             }
 
@@ -666,13 +687,17 @@ pub(crate) fn patch(
                         name, entry_addr, e
                     ))
                 })?;
+                mark = Some(PatchMark {
+                    offset,
+                    bytes: b_insn.to_le_bytes().to_vec(),
+                });
 
                 tramp_offset = (tramp_offset + stub.len() as u64 + 3) & !3;
             }
         }
     }
 
-    Ok(())
+    Ok(mark)
 }
 
 #[cfg(test)]
