@@ -621,3 +621,31 @@ print('OK')
     assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
     assert_eq!(result.stdout_str().unwrap_or("").trim(), "OK");
 }
+
+/// Without ASLR every exec maps its vDSO at the same address, so the address
+/// cannot tell a fresh vDSO from a patched one.
+#[tokio::test]
+async fn test_time_start_without_aslr_reaches_every_exec() {
+    let y2k = SystemTime::UNIX_EPOCH + Duration::from_secs(961027200);
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .time_start(y2k)
+        .no_randomize_memory(true)
+        .build()
+        .unwrap();
+    let result = policy
+        .run(&["sh", "-c", "date -u +%Y; date -u +%Y; date -u +%Y"])
+        .await
+        .unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+    let years: Vec<&str> = result
+        .stdout_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert_eq!(years, ["2000", "2000", "2000"]);
+}
