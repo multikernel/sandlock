@@ -42,6 +42,7 @@ use crate::seccomp::notif::{
     decode_open_args, id_valid, read_child_mem, write_child_mem, write_child_mem_force, NotifAction,
 };
 use crate::seccomp::state::{CowState, PerProcessState, ProcessIndex};
+use crate::sys::fs::CreateMode;
 use crate::sys::structs::SeccompNotif;
 
 /// Acquire the per-process state handle for `notif.pid`. Returns
@@ -267,10 +268,10 @@ pub(crate) fn open_confined(
     workdir_root: &Path,
     real_path: &Path,
     flags: i32,
-    mode: u32,
+    mode: CreateMode,
 ) -> Result<RawFd, i32> {
     let (root, rel) = pick_root_rel(upper_root, workdir_root, real_path)?;
-    crate::sys::fs::openat2_in_root(root, &rel, flags, mode)
+    crate::sys::fs::create_in_root(root, &rel, flags, mode, 0)
 }
 
 /// The branch's directories, taken under the lock for work done without it.
@@ -454,7 +455,7 @@ pub(crate) struct CowOpen {
     pub(crate) path: String,
     pub(crate) flags: u64,
     pub(crate) open_flags: i32,
-    pub(crate) mode: u32,
+    pub(crate) mode: CreateMode,
     /// Chroot mode has no kernel open to fall back to after a copy.
     pub(crate) may_continue: bool,
 }
@@ -597,11 +598,7 @@ pub(crate) async fn handle_cow_open(
         // Strip O_EXCL — the COW layer already verified exclusivity. Keeping it
         // would fail because we may have just copied the file into upper.
         open_flags: (flags & !(libc::O_EXCL as u64)) as i32,
-        // Honor the child's requested creation mode (masked to permission bits).
-        // Hardcoding 0o666 dropped the execute bits, so a binary copied into the
-        // workdir (e.g. `cp /bin/echo m`) landed in upper non-executable and
-        // `./m` failed with EACCES. The kernel ignores mode unless O_CREAT is set.
-        mode: (mode & 0o7777) as u32,
+        mode: CreateMode::for_open(notif.pid, flags, mode),
         may_continue: true,
     };
     // An unmodified lower entry the kernel cannot reach from the child's
@@ -624,10 +621,11 @@ enum CowWriteOp {
     },
     Mkdir {
         path: String,
+        mode: CreateMode,
     },
     Mknod {
         path: String,
-        mode: u32,
+        mode: CreateMode,
         dev: u64,
     },
     Rename {
@@ -662,7 +660,7 @@ impl CowWriteOp {
     fn remap_upper_paths(&mut self, cow: &SeccompCowBranch) {
         match self {
             CowWriteOp::Unlink { path, .. }
-            | CowWriteOp::Mkdir { path }
+            | CowWriteOp::Mkdir { path, .. }
             | CowWriteOp::Mknod { path, .. }
             | CowWriteOp::Chmod { path, .. }
             | CowWriteOp::Chown { path, .. }
@@ -723,13 +721,14 @@ fn parse_cow_write(
     if nr == libc::SYS_mkdirat {
         return Some(CowWriteOp::Mkdir {
             path: read_resolved(notif, 1, Some(0), notif_fd, virtual_cwd)?,
+            mode: CreateMode::for_mkdir(notif.pid, notif.data.args[2]),
         });
     }
     if nr == libc::SYS_mknodat {
         // mknodat(dirfd, pathname, mode, dev)
         return Some(CowWriteOp::Mknod {
             path: read_resolved(notif, 1, Some(0), notif_fd, virtual_cwd)?,
-            mode: notif.data.args[2] as u32,
+            mode: CreateMode::for_task(notif.pid, notif.data.args[2] as u32),
             dev: notif.data.args[3],
         });
     }
@@ -786,13 +785,14 @@ fn parse_cow_write(
     if Some(nr) == arch::sys_mkdir() {
         return Some(CowWriteOp::Mkdir {
             path: read_resolved(notif, 0, None, notif_fd, virtual_cwd)?,
+            mode: CreateMode::for_mkdir(notif.pid, notif.data.args[1]),
         });
     }
     if Some(nr) == arch::sys_mknod() {
         // mknod(pathname, mode, dev)
         return Some(CowWriteOp::Mknod {
             path: read_resolved(notif, 0, None, notif_fd, virtual_cwd)?,
-            mode: notif.data.args[1] as u32,
+            mode: CreateMode::for_task(notif.pid, notif.data.args[1] as u32),
             dev: notif.data.args[2],
         });
     }
@@ -954,11 +954,11 @@ fn apply_write(cow: &mut SeccompCowBranch, op: &CowWriteOp) -> NotifAction {
             }
             unlink_result(cow.handle_unlink(path, is_dir))
         }
-        CowWriteOp::Mkdir { ref path } => {
+        CowWriteOp::Mkdir { ref path, mode } => {
             if !cow.matches(path) {
                 return NotifAction::Continue;
             }
-            cow_result(cow.handle_mkdir(path))
+            cow_result(cow.handle_mkdir(path, mode))
         }
         CowWriteOp::Mknod {
             ref path,
@@ -1459,7 +1459,7 @@ pub(crate) async fn handle_cow_exec(
         &workdir_root,
         &upper_path,
         libc::O_RDONLY | libc::O_CLOEXEC,
-        0,
+        CreateMode::default(),
     ) {
         Ok(fd) => fd,
         Err(_) => return NotifAction::Errno(libc::ENOENT),
@@ -1694,7 +1694,7 @@ pub(crate) async fn handle_cow_chdir(
         &workdir_root,
         &upper_path,
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        0,
+        CreateMode::default(),
     ) {
         Ok(fd) => fd,
         Err(_) => return NotifAction::Errno(libc::ENOENT),
@@ -1797,6 +1797,7 @@ pub(crate) async fn handle_cow_getcwd(
 #[cfg(test)]
 mod confine_tests {
     use super::open_confined;
+    use crate::sys::fs::CreateMode;
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use tempfile::TempDir;
@@ -1811,7 +1812,13 @@ mod confine_tests {
         let lower = TempDir::new().unwrap();
         std::fs::write(lower.path().join("ok.txt"), "data").unwrap();
         let real = lower.path().join("ok.txt");
-        match open_confined(upper.path(), lower.path(), &real, libc::O_RDONLY, 0) {
+        match open_confined(
+            upper.path(),
+            lower.path(),
+            &real,
+            libc::O_RDONLY,
+            CreateMode::default(),
+        ) {
             Ok(fd) => {
                 assert_eq!(
                     std::fs::read_to_string(format!("/proc/self/fd/{}", fd)).unwrap(),
@@ -1831,7 +1838,13 @@ mod confine_tests {
         // workdir/link -> /etc/passwd
         symlink("/etc/passwd", lower.path().join("link")).unwrap();
         let real = lower.path().join("link");
-        match open_confined(upper.path(), lower.path(), &real, libc::O_RDONLY, 0) {
+        match open_confined(
+            upper.path(),
+            lower.path(),
+            &real,
+            libc::O_RDONLY,
+            CreateMode::default(),
+        ) {
             // Confined: /etc/passwd resolves under <lower>/etc/passwd, absent.
             Err(libc::ENOENT) | Err(libc::ENOSYS) => {}
             Ok(fd) => {
@@ -1854,7 +1867,13 @@ mod confine_tests {
         // workdir/evil -> /etc, child opens evil/passwd
         symlink("/etc", lower.path().join("evil")).unwrap();
         let real = lower.path().join("evil/passwd");
-        match open_confined(upper.path(), lower.path(), &real, libc::O_RDONLY, 0) {
+        match open_confined(
+            upper.path(),
+            lower.path(),
+            &real,
+            libc::O_RDONLY,
+            CreateMode::default(),
+        ) {
             Err(libc::ENOENT) | Err(libc::ENOSYS) => {}
             Ok(fd) => {
                 let resolved = read_fd_path(fd);
@@ -1875,7 +1894,13 @@ mod confine_tests {
         let lower = TempDir::new().unwrap();
         let real = Path::new("/etc/passwd");
         assert_eq!(
-            open_confined(upper.path(), lower.path(), real, libc::O_RDONLY, 0),
+            open_confined(
+                upper.path(),
+                lower.path(),
+                real,
+                libc::O_RDONLY,
+                CreateMode::default()
+            ),
             Err(libc::EACCES)
         );
     }

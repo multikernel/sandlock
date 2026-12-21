@@ -63,7 +63,7 @@ use crate::seccomp::notif::{
     decode_open_args, read_child_mem, write_child_mem, NotifAction, NotifPolicy,
 };
 use crate::seccomp::state::{ChrootState, CowState, ProcessIndex};
-use crate::sys::fs::{openat2_in_root, openat2_in_root_with_resolve};
+use crate::sys::fs::{create_in_root, openat2_in_root, openat2_in_root_with_resolve, CreateMode};
 use crate::sys::structs::{SeccompNotif, SeccompNotifAddfd, SECCOMP_IOCTL_NOTIF_ADDFD};
 
 // ============================================================
@@ -638,6 +638,21 @@ fn exec_on_host(f: impl FnOnce(*const libc::c_char) -> libc::c_int, host: &Path)
     }
 }
 
+fn mkdir_on_host(host: &Path, mode: CreateMode) -> NotifAction {
+    let made = exec_on_host(
+        |p| unsafe { libc::mkdir(p, mode.bits() as libc::mode_t) },
+        host,
+    );
+    if let (NotifAction::ReturnValue(_), Some(parent), Some(name)) = (
+        &made,
+        host.parent(),
+        host.file_name().and_then(|n| n.to_str()),
+    ) {
+        mode.restore_entry(parent, name);
+    }
+    made
+}
+
 // ============================================================
 // openat handler
 // ============================================================
@@ -652,8 +667,8 @@ pub(crate) async fn handle_chroot_open(
     // Every open spelling lands here, and they do not share an argument
     // layout: openat2 keeps flags, mode and resolve in a struct open_how in
     // child memory, where args[2] is the pointer to it rather than the flags.
-    let (dirfd, path_ptr, flags, resolve) = match decode_open_args(notif, notif_fd) {
-        Some(a) => (a.dirfd, a.path_ptr, a.flags, a.resolve),
+    let (dirfd, path_ptr, flags, mode, resolve) = match decode_open_args(notif, notif_fd) {
+        Some(a) => (a.dirfd, a.path_ptr, a.flags, a.mode, a.resolve),
         None => return NotifAction::Continue,
     };
 
@@ -687,13 +702,7 @@ pub(crate) async fn handle_chroot_open(
         return action;
     }
 
-    // openat2 rejects a non-zero mode unless O_CREAT/O_TMPFILE is set (stricter
-    // than openat), so only supply a creation mode when the child asks to create.
-    // O_TMPFILE is a composite (__O_TMPFILE | O_DIRECTORY), so it must be matched
-    // as a full mask, not with a bitwise-and that any O_DIRECTORY open would trip.
-    let flags_i = flags as i32;
-    let creates = flags_i & libc::O_CREAT != 0 || flags_i & libc::O_TMPFILE == libc::O_TMPFILE;
-    let mode = if creates { 0o666 } else { 0 };
+    let mode = CreateMode::for_open(notif.pid, flags, mode);
 
     // COW path: the branch picks the layer, the kernel resolves the rest.
     // A symlink in the image is followed inside that layer's root, never on
@@ -727,7 +736,7 @@ async fn chroot_cow_open(
     cow_state: &Arc<Mutex<CowState>>,
     host_path: &Path,
     flags: u64,
-    mode: u32,
+    mode: CreateMode,
 ) -> Option<NotifAction> {
     use crate::cow::dispatch::{Caller, CowOpen, Layers};
 
@@ -830,7 +839,7 @@ fn open_in_namespace(
     child_pid: u32,
     virtual_path: &Path,
     flags: i32,
-    mode: u32,
+    mode: CreateMode,
     resolve: u64,
 ) -> Result<OwnedFd, i32> {
     let vp_str = virtual_path.to_string_lossy();
@@ -845,7 +854,7 @@ fn open_in_namespace(
         Some((mt, sub)) => (mt.to_path_buf(), sub),
         None => (ctx.root.to_path_buf(), vp_str.to_string()),
     };
-    match openat2_in_root_with_resolve(&root, &sub, flags, mode, resolve) {
+    match create_in_root(&root, &sub, flags, mode, resolve) {
         // Category 1. ADDFD refuses an O_PATH source, so hand over a readable
         // handle: the caller already checked can_read on this path. Only a
         // fresh open is swapped, never a dup of the child's own descriptor.
@@ -1501,7 +1510,8 @@ pub(crate) async fn handle_chroot_write(
         if !ctx.can_write(&vp) {
             return NotifAction::Errno(libc::EACCES);
         }
-        let mode = notif.data.args[2] as u32;
+        let mode = CreateMode::for_mkdir(notif.pid, notif.data.args[2]);
+        let on_host = || mkdir_on_host(&host_path, mode);
 
         {
             #[cfg(feature = "cow")]
@@ -1510,17 +1520,11 @@ pub(crate) async fn handle_chroot_write(
             if let Some(cow) = cs.branch.as_mut() {
                 let s = host_path.to_string_lossy();
                 if cow.matches(&s) {
-                    match cow.handle_mkdir(&s) {
-                        Ok(true) => return NotifAction::ReturnValue(0),
-                        Err(crate::error::BranchError::QuotaExceeded) => {
-                            return NotifAction::Errno(libc::ENOSPC)
-                        }
-                        _ => {}
-                    }
+                    return branch_answer(cow.handle_mkdir(&s, mode), on_host);
                 }
             }
         }
-        return exec_on_host(|p| unsafe { libc::mkdir(p, mode) }, &host_path);
+        return on_host();
     }
 
     // renameat carries the same (olddirfd, oldpath, newdirfd, newpath) slots

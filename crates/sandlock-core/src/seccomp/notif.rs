@@ -819,7 +819,6 @@ pub(crate) struct OpenArgs {
     pub(crate) dirfd: i64,
     pub(crate) path_ptr: u64,
     pub(crate) flags: u64,
-    #[allow(dead_code)]
     pub(crate) mode: u64,
     /// `openat2` `resolve` flags (`RESOLVE_*`); 0 for `open`/`openat`.
     pub(crate) resolve: u64,

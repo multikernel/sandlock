@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::error::BranchError;
+use crate::sys::fs::CreateMode;
 
 /// O_* flags for detecting writes. These differ across Linux architectures.
 const O_WRONLY: u64 = libc::O_WRONLY as u64;
@@ -2009,17 +2010,26 @@ impl SeccompCowBranch {
     /// Handle mkdirat.
     ///
     /// Returns `Err(QuotaExceeded)` when the directory would exceed `max_disk`.
-    pub fn handle_mkdir(&mut self, path: &str) -> Result<bool, BranchError> {
+    /// Returns `Err(Exists)` when the merged view already has the name.
+    pub fn handle_mkdir(&mut self, path: &str, mode: CreateMode) -> Result<bool, BranchError> {
         let rel = match self.safe_rel(path) {
             Some(r) => r,
             None => return Ok(false),
         };
+        if self.merged_entry_is_dir(&rel).is_some() {
+            return Err(BranchError::Exists);
+        }
         self.touch_parents(&rel);
         self.touch(&rel);
         self.check_quota(4096)?; // directory metadata
         self.has_changes = true;
-        let ok = crate::sys::fs::mkdirp_in_root(&self.upper, &rel, 0o755).is_ok();
+        // The parent may only exist in the lower.
+        if let Some(p) = parent_rel(&rel) {
+            let _ = crate::sys::fs::mkdirp_in_root(&self.upper, p, 0o755);
+        }
+        let ok = crate::sys::fs::mkdir_in_root(&self.upper, &rel, mode.bits()).is_ok();
         if ok {
+            mode.restore_entry(&self.upper, &rel);
             self.disk_used += 4096;
         }
         Ok(ok)
@@ -2029,11 +2039,16 @@ impl SeccompCowBranch {
     ///
     /// Returns `Err(QuotaExceeded)` when the node would exceed `max_disk`.
     /// Returns `Err(Denied)` when the node type is S_IFBLK or S_IFCHR.
-    pub fn handle_mknod(&mut self, path: &str, mode: u32, dev: u64) -> Result<bool, BranchError> {
+    pub fn handle_mknod(
+        &mut self,
+        path: &str,
+        mode: CreateMode,
+        dev: u64,
+    ) -> Result<bool, BranchError> {
         // Only S_IFIFO, S_IFSOCK, S_IFREG, and 0 are permitted.
         // S_IFBLK/S_IFCHR are rejected: the supervisor creates nodes under its
         // own credentials, making device nodes a sandbox escape on root runs.
-        let file_type = mode & libc::S_IFMT as u32; // strips the permission bits
+        let file_type = mode.bits() & libc::S_IFMT as u32; // strips the permission bits
         let allowed = file_type == 0
             || file_type == libc::S_IFREG as u32
             || file_type == libc::S_IFIFO as u32
@@ -2054,8 +2069,9 @@ impl SeccompCowBranch {
         if let Some(p) = parent_rel(&rel) {
             let _ = crate::sys::fs::mkdirp_in_root(&self.upper, p, 0o755);
         }
-        let ok = crate::sys::fs::mknod_in_root(&self.upper, &rel, mode, dev).is_ok();
+        let ok = crate::sys::fs::mknod_in_root(&self.upper, &rel, mode.bits(), dev).is_ok();
         if ok {
+            mode.restore_entry(&self.upper, &rel);
             self.disk_used += 256;
         }
         Ok(ok)
@@ -2778,6 +2794,7 @@ impl SeccompCowBranch {
 
         // Copy upper to workdir
         let mut synced_dirs = HashSet::new();
+        let mut unwritable_dirs = Vec::new();
         for entry in entries {
             let rel = entry.path().strip_prefix(&self.upper).unwrap();
             let rel_str = match rel.to_str() {
@@ -2795,11 +2812,26 @@ impl SeccompCowBranch {
             };
             let dest = self.workdir.join(rel);
             if entry.file_type().is_dir() {
-                crate::sys::fs::mkdirp_in_root(&self.workdir, rel_str, 0o755)
-                    .map_err(|e| BranchError::Operation(format!("mkdir: {}", e)))?;
-                // `mkdirp_in_root` reports `EEXIST` as success, so without this
-                // an entry of another type already at that path would swallow
-                // the whole subdirectory and still return `Ok(())`.
+                let mode = entry
+                    .metadata()
+                    .map(|m| m.mode() & 0o7777)
+                    .map_err(|e| BranchError::Operation(format!("stat: {}", e)))?;
+                match crate::sys::fs::mkdir_in_root(&self.workdir, rel_str, mode | 0o700) {
+                    Ok(()) => {
+                        let setgid = libc::S_ISGID as u32;
+                        let inherited = dest.symlink_metadata().map_or(0, |m| m.mode() & setgid);
+                        let mode = mode | inherited;
+                        let _ = crate::sys::fs::chmod_in_root(&self.workdir, rel_str, mode | 0o700);
+                        if mode & 0o700 != 0o700 {
+                            unwritable_dirs.push((rel_str.to_string(), mode));
+                        }
+                    }
+                    Err(libc::EEXIST) => {}
+                    Err(e) => return Err(BranchError::Operation(format!("mkdir: {}", e))),
+                }
+                // `EEXIST` is fine for a directory, but an entry of another type
+                // already at that path would swallow the whole subdirectory and
+                // still return `Ok(())`.
                 if !dest.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false) {
                     return Err(BranchError::Operation(format!(
                         "mkdir: {} exists in the workdir and is not a directory",
@@ -2888,6 +2920,11 @@ impl SeccompCowBranch {
                 self.drop_merged_entry(entry.path());
                 synced_dirs.insert(dest.parent().unwrap().to_path_buf());
             }
+        }
+
+        // Only now: their contents had to be merged first.
+        for (rel, mode) in unwritable_dirs.iter().rev() {
+            let _ = crate::sys::fs::chmod_in_root(&self.workdir, rel, *mode);
         }
 
         // fsync modified directories
@@ -5054,7 +5091,9 @@ mod tests {
         let mut branch =
             SeccompCowBranch::create(workdir.path(), Some(storage.path()), 100).unwrap();
         let path = abs(&branch, "newdir");
-        let err = branch.handle_mkdir(&path).unwrap_err();
+        let err = branch
+            .handle_mkdir(&path, CreateMode::exact(0o755))
+            .unwrap_err();
         assert!(matches!(err, BranchError::QuotaExceeded));
     }
 
@@ -5064,7 +5103,10 @@ mod tests {
         let mut branch =
             SeccompCowBranch::create(workdir.path(), Some(storage.path()), 5000).unwrap();
         let path = abs(&branch, "newdir");
-        assert!(matches!(branch.handle_mkdir(&path), Ok(true)));
+        assert!(matches!(
+            branch.handle_mkdir(&path, CreateMode::exact(0o755)),
+            Ok(true)
+        ));
     }
 
     #[test]
@@ -5637,7 +5679,9 @@ mod tests {
 
         // Create a directory in the upper layer via handle_mkdir.
         let dir_path = abs(&branch, "mydir");
-        assert!(branch.handle_mkdir(&dir_path).unwrap());
+        assert!(branch
+            .handle_mkdir(&dir_path, CreateMode::exact(0o755))
+            .unwrap());
 
         // unlink (is_dir=false) on a directory must fail with EISDIR.
         let err = branch.handle_unlink(&dir_path, false).unwrap_err();
@@ -5651,7 +5695,9 @@ mod tests {
 
         // Create a directory in the upper layer.
         let dir_path = abs(&branch, "mydir");
-        assert!(branch.handle_mkdir(&dir_path).unwrap());
+        assert!(branch
+            .handle_mkdir(&dir_path, CreateMode::exact(0o755))
+            .unwrap());
 
         // rmdir (is_dir=true) on a real directory should succeed.
         assert!(branch.handle_unlink(&dir_path, true).unwrap());
@@ -5780,7 +5826,9 @@ mod tests {
         let escape_path = format!("{}/evil/sandlock_escape_dir", wd.display());
         // Confined: the write is clamped to the upper root and must be refused.
         assert!(
-            !branch.handle_mkdir(&escape_path).unwrap(),
+            !branch
+                .handle_mkdir(&escape_path, CreateMode::exact(0o755))
+                .unwrap(),
             "handle_mkdir reported success writing through an escaping symlink"
         );
         assert!(
@@ -5864,7 +5912,9 @@ mod tests {
         ));
         // Re-created in the upper: the shadow makes it visible again and the
         // open goes back to the normal resolution.
-        assert!(branch.handle_mkdir(&path).unwrap());
+        assert!(branch
+            .handle_mkdir(&path, CreateMode::exact(0o755))
+            .unwrap());
         assert!(matches!(branch.handle_open(&path, dirflag), Ok(None)));
         assert!(!matches!(
             branch.prepare_open(&path, dirflag),
@@ -5918,7 +5968,9 @@ mod tests {
         let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
         branch.mark_deleted("d");
         let wd = branch.workdir_str().to_string();
-        assert!(branch.handle_mkdir(&format!("{}/d", wd)).unwrap());
+        assert!(branch
+            .handle_mkdir(&format!("{}/d", wd), CreateMode::exact(0o755))
+            .unwrap());
 
         assert!(!branch.is_deleted("d"));
         assert!(branch.is_deleted("d/old.txt"));
@@ -5988,7 +6040,9 @@ mod tests {
         let (workdir, storage) = setup_workdir();
         let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
         let wd = branch.workdir_str().to_string();
-        assert!(branch.handle_mkdir(&format!("{}/newdir", wd)).unwrap());
+        assert!(branch
+            .handle_mkdir(&format!("{}/newdir", wd), CreateMode::exact(0o755))
+            .unwrap());
         fs::write(branch.upper_dir().join("newdir/f.txt"), "x").unwrap();
         assert_eq!(
             branch.handle_unlink(&format!("{}/newdir", wd), true),
@@ -6532,7 +6586,7 @@ mod tests {
         let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
         let path = format!("{}/made", branch.workdir_str());
         assert!(branch
-            .handle_mknod(&path, libc::S_IFIFO as u32 | 0o644, 0)
+            .handle_mknod(&path, CreateMode::exact(libc::S_IFIFO as u32 | 0o644), 0)
             .unwrap());
         assert_eq!(
             branch.handle_open(&path, libc::O_WRONLY as u64).unwrap(),
@@ -6553,7 +6607,7 @@ mod tests {
             let mut b = SeccompCowBranch::create(&wd, Some(&sd), 0).unwrap();
             let path = format!("{}/made", b.workdir_str());
             assert!(b
-                .handle_mknod(&path, libc::S_IFIFO as u32 | 0o640, 0)
+                .handle_mknod(&path, CreateMode::exact(libc::S_IFIFO as u32 | 0o640), 0)
                 .unwrap());
             let _ = tx.send(b.commit());
         });
@@ -6962,7 +7016,9 @@ mod tests {
         // still outstanding.
         let recreated = format!("{}/link/d", branch.workdir.display());
         assert!(
-            branch.handle_mkdir(&recreated).unwrap(),
+            branch
+                .handle_mkdir(&recreated, CreateMode::exact(0o755))
+                .unwrap(),
             "the upper mkdir must succeed"
         );
         fs::write(branch.upper.join("link/d/new.txt"), "fresh").unwrap();
@@ -7611,7 +7667,10 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
         assert!(branch
-            .handle_mkdir(&format!("{}/newdir", branch.workdir_str()))
+            .handle_mkdir(
+                &format!("{}/newdir", branch.workdir_str()),
+                CreateMode::exact(0o755)
+            )
             .unwrap());
 
         let c = &by_path(&branch)["newdir"];
@@ -7691,7 +7750,9 @@ mod tests {
         assert!(branch
             .handle_unlink(&format!("{wd}/gone.txt"), false)
             .unwrap());
-        assert!(branch.handle_mkdir(&format!("{wd}/newdir")).unwrap());
+        assert!(branch
+            .handle_mkdir(&format!("{wd}/newdir"), CreateMode::exact(0o755))
+            .unwrap());
         let live = sorted_changes(branch.changes().unwrap());
         assert_eq!(live.len(), 3);
         assert!(live.iter().all(|c| c

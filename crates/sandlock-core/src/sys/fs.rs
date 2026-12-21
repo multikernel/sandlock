@@ -31,6 +31,112 @@ fn last_errno(fallback: i32) -> i32 {
         .unwrap_or(fallback)
 }
 
+/// Permissions for a file the supervisor creates on a task's behalf. The
+/// kernel applies the supervisor's umask to it, not the task's, and that one
+/// cannot be changed: it is shared with every thread of the host program.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CreateMode {
+    bits: u32,
+    /// Bits the supervisor's umask takes from the file and the task's does not.
+    stripped: u32,
+}
+
+impl CreateMode {
+    pub(crate) fn for_task(pid: u32, requested: u32) -> Self {
+        let (Some(task), Some(own)) = (read_umask(pid), read_umask(std::process::id())) else {
+            return Self {
+                bits: requested,
+                stripped: 0,
+            };
+        };
+        let bits = requested & !task;
+        Self {
+            bits,
+            stripped: bits & own,
+        }
+    }
+
+    /// openat2 refuses a mode on an open that creates nothing.
+    pub(crate) fn for_open(pid: u32, flags: u64, requested: u64) -> Self {
+        let flags = flags as i32;
+        // O_TMPFILE includes O_DIRECTORY, so it only counts as a full match.
+        if flags & libc::O_CREAT != 0 || flags & libc::O_TMPFILE == libc::O_TMPFILE {
+            Self::for_task(pid, (requested & 0o7777) as u32)
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(crate) fn for_mkdir(pid: u32, requested: u64) -> Self {
+        Self::for_task(pid, (requested & 0o1777) as u32)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exact(bits: u32) -> Self {
+        Self { bits, stripped: 0 }
+    }
+
+    pub(crate) fn bits(self) -> u32 {
+        self.bits
+    }
+
+    /// Give a just created entry the bits back. Best-effort: a failure leaves
+    /// it less accessible than asked for, never more.
+    pub(crate) fn restore_entry(self, root: &Path, rel: &str) {
+        if self.stripped == 0 {
+            return;
+        }
+        if let Ok(fd) = opath_in_root(root, rel, false) {
+            self.restore(fd);
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    fn restore(self, fd: RawFd) {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } < 0 {
+            return;
+        }
+        // Added to what is there: a setgid parent passes its bit on.
+        let mode = (st.st_mode as u32 & 0o7777) | self.stripped;
+        // fchmod refuses an O_PATH descriptor, its /proc link does not.
+        if let Ok(link) = CString::new(format!("/proc/self/fd/{fd}")) {
+            unsafe { libc::chmod(link.as_ptr(), mode as libc::mode_t) };
+        }
+    }
+}
+
+fn read_umask(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let umask = status.lines().find_map(|l| l.strip_prefix("Umask:"))?;
+    u32::from_str_radix(umask.trim(), 8).ok()
+}
+
+/// [`openat2_in_root_with_resolve`] for an open that may create the file.
+pub(crate) fn create_in_root(
+    root: &Path,
+    path: &str,
+    flags: i32,
+    mode: CreateMode,
+    resolve: u64,
+) -> Result<RawFd, i32> {
+    let open = |flags| openat2_in_root_with_resolve(root, path, flags, mode.bits, resolve);
+    if mode.stripped == 0 {
+        return open(flags);
+    }
+    let fd = if flags & libc::O_TMPFILE == libc::O_TMPFILE {
+        open(flags)?
+    } else {
+        // An existing file keeps its mode, and only O_EXCL tells the two apart.
+        match open(flags | libc::O_EXCL) {
+            Err(libc::EEXIST) if flags & libc::O_EXCL == 0 => return open(flags),
+            result => result?,
+        }
+    };
+    mode.restore(fd);
+    Ok(fd)
+}
+
 /// Open a path confined within `root` using `openat2(RESOLVE_IN_ROOT)`.
 ///
 /// The kernel handles symlink resolution, `..` traversal, and prevents
