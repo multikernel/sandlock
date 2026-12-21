@@ -2828,3 +2828,85 @@ async fn test_seccomp_cow_staged_links_respect_fs_deny() {
     );
     let _ = fs::remove_dir_all(&workdir);
 }
+
+/// The supervisor creates files for the program, but the mode and the umask
+/// are the program's own, in the branch and after the commit.
+#[tokio::test]
+async fn test_cow_create_uses_the_callers_mode_and_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let workdir = temp_dir("create-mode");
+    fs::write(workdir.join("old"), "x").unwrap();
+    fs::set_permissions(workdir.join("old"), fs::Permissions::from_mode(0o640)).unwrap();
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_write(&workdir)
+        .workdir(&workdir)
+        .cwd(&workdir)
+        .on_exit(BranchAction::Commit)
+        .build()
+        .unwrap();
+    let script = r#"
+import os
+def make(tag, umask, mode):
+    os.umask(umask)
+    os.close(os.open('file-' + tag, os.O_WRONLY | os.O_CREAT, mode))
+    os.mkdir('dir-' + tag, mode)
+    os.mkfifo('fifo-' + tag, mode)
+make('private', 0o077, 0o777)
+make('open', 0, 0o777)
+os.mkdir('dir-readonly', 0o555)
+os.close(os.open('old', os.O_WRONLY | os.O_CREAT, 0o777))
+for name in sorted(os.listdir('.')):
+    print(name, oct(os.stat(name).st_mode & 0o777))
+"#;
+    let result = policy.run(&["python3", "-c", script]).await.unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+
+    let want = [
+        ("dir-open", 0o777),
+        ("dir-private", 0o700),
+        ("dir-readonly", 0o555),
+        ("fifo-open", 0o777),
+        ("fifo-private", 0o700),
+        ("file-open", 0o777),
+        ("file-private", 0o700),
+        ("old", 0o640),
+    ];
+    let seen: Vec<&str> = result.stdout_str().unwrap_or("").lines().collect();
+    assert_eq!(seen, want.map(|(name, mode)| format!("{name} 0o{mode:o}")));
+    for (name, mode) in want {
+        let committed = fs::metadata(workdir.join(name)).unwrap();
+        assert_eq!(committed.permissions().mode() & 0o777, mode, "{name}");
+    }
+    let _ = fs::remove_dir_all(&workdir);
+}
+
+/// Scripts use mkdir as a lock, so it has to fail when the name is taken in
+/// either layer, and leave what is there alone.
+#[tokio::test]
+async fn test_cow_mkdir_refuses_an_existing_name() {
+    let workdir = temp_dir("mkdir-exists");
+    fs::create_dir(workdir.join("lower")).unwrap();
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_write(&workdir)
+        .workdir(&workdir)
+        .cwd(&workdir)
+        .on_exit(BranchAction::Abort)
+        .build()
+        .unwrap();
+    let script =
+        "mkdir new && ! mkdir new && ! mkdir lower && mkdir -p lower/a/b && test -d lower/a/b";
+    let result = policy.run(&["sh", "-c", script]).await.unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+    let _ = fs::remove_dir_all(&workdir);
+}
