@@ -200,18 +200,23 @@ pub(crate) fn stat_dirent(path: &Path) -> Option<(u8, u64)> {
 /// directories at s_maxbytes).
 const COOKIE_BASE: i64 = 1 << 39;
 
-/// FNV-1a of the name, kept stable across releases and hosts.
+/// FNV-1a, for values that must stay the same across releases and hosts,
+/// which std's hashers do not promise.
+pub(crate) fn fnv1a(parts: &[&[u8]]) -> u64 {
+    parts
+        .iter()
+        .flat_map(|part| part.iter())
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
 fn dirent_cookie(name: &str) -> i64 {
     const SPAN: u64 = (1 << 39) - 3;
     match name {
         "." => COOKIE_BASE + 1,
         ".." => COOKIE_BASE + 2,
-        _ => {
-            let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-                (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
-            });
-            COOKIE_BASE + 3 + (hash % SPAN) as i64
-        }
+        _ => COOKIE_BASE + 3 + (fnv1a(&[name.as_bytes()]) % SPAN) as i64,
     }
 }
 

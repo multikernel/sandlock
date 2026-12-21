@@ -140,6 +140,9 @@ pub struct PerProcessState {
     /// Credited back to the global total when the address space goes away
     /// (exec replaces it, or the process exits).
     pub mem_charged: u64,
+    /// Seeded random bytes, from the first request on. Like the memory
+    /// charge, only the thread-group leader's entry carries it.
+    pub(crate) random: Option<crate::random::ProcessStream>,
 }
 
 // ============================================================
@@ -377,6 +380,12 @@ impl ProcessIndex {
             }
         }
         Some(Arc::clone(&entry.state))
+    }
+
+    /// Nearest tracked ancestor of `pid`. A forked child that has made no
+    /// notified syscall is untracked, so the direct parent may be missing.
+    pub(crate) fn tracked_parent(&self, pid: i32) -> Option<i32> {
+        std::iter::successors(read_ppid(pid), |&p| read_ppid(p)).find(|&p| self.contains(p))
     }
 
     /// Cheap tracked-process test — used by /proc virtualization to
@@ -661,15 +670,15 @@ impl NetworkState {
 pub struct TimeRandomState {
     /// Clock offset for time virtualization.
     pub time_offset: Option<i64>,
-    /// Deterministic PRNG state (seeded from policy).
-    pub random_state: Option<rand_chacha::ChaCha8Rng>,
+    /// Per-process random streams (seeded from policy).
+    pub(crate) random_streams: Option<crate::random::RandomStreams>,
 }
 
 impl TimeRandomState {
-    pub fn new(time_offset: Option<i64>, random_state: Option<rand_chacha::ChaCha8Rng>) -> Self {
+    pub fn new(time_offset: Option<i64>, random_seed: Option<u64>) -> Self {
         Self {
             time_offset,
-            random_state,
+            random_streams: random_seed.map(crate::random::RandomStreams::new),
         }
     }
 }

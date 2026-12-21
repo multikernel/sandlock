@@ -2815,11 +2815,7 @@ impl Sandbox {
                 ca_inject_pem: ca_inject_pem.clone(),
             };
 
-            use rand::SeedableRng;
-            use rand_chacha::ChaCha8Rng;
-
-            let random_state = self.random_seed.map(|seed| ChaCha8Rng::seed_from_u64(seed));
-            let time_random_state = TimeRandomState::new(time_offset, random_state);
+            let time_random_state = TimeRandomState::new(time_offset, self.random_seed);
 
             let mut net_state = NetworkState::new();
             let resolved_deny = network::resolve_net_deny(&self.net_deny);

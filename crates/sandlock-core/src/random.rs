@@ -9,15 +9,134 @@
 // not a security failure. No access-control decision is being made on
 // user-memory contents, so the seccomp_unotify TOCTOU class doesn't apply.
 
-use rand::RngCore;
+use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::{Path, PathBuf};
 
+use crate::dirents::fnv1a;
+use crate::seccomp::ctx::SupervisorCtx;
 use crate::seccomp::notif::{write_child_mem, NotifAction};
+use crate::seccomp::state::ProcessIndex;
 use crate::sys::structs::SeccompNotif;
 use crate::sys::syscall;
+
+/// Lineage of a process with no tracked ancestor.
+const ROOT: u64 = 0;
+
+/// One program's own random bytes. A single stream for the whole sandbox
+/// would hand bytes out in scheduling order, which differs between two runs
+/// of the same parallel build.
+pub(crate) struct ProcessStream {
+    argv: Vec<u8>,
+    rng: ChaCha8Rng,
+}
+
+/// Picks a process's random bytes from its command line, its directory and
+/// the commands that launched it. Pids and start order would not do: they
+/// change from one run of a parallel build to the next.
+pub(crate) struct RandomStreams {
+    seed: u64,
+    /// How many streams each command has opened, so that running it twice
+    /// does not repeat its random bytes.
+    repeats: HashMap<u64, u64>,
+}
+
+impl RandomStreams {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            repeats: HashMap::new(),
+        }
+    }
+
+    fn open(&mut self, lineage: u64, argv: Vec<u8>, cwd: &Path) -> ProcessStream {
+        let command = fnv1a(&[
+            &extend_lineage(lineage, &argv).to_le_bytes(),
+            cwd.as_os_str().as_bytes(),
+        ]);
+        let repeat = self.repeats.entry(command).or_default();
+        let id = fnv1a(&[&command.to_le_bytes(), &repeat.to_le_bytes()]);
+        *repeat += 1;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        rng.set_stream(id);
+        ProcessStream { argv, rng }
+    }
+
+    /// Run `f` on the stream of the program `pid` is running, or return
+    /// `None` when the process is not tracked.
+    pub(crate) async fn with_rng<T>(
+        &mut self,
+        ctx: &SupervisorCtx,
+        pid: i32,
+        f: impl FnOnce(&mut ChaCha8Rng) -> T,
+    ) -> Option<T> {
+        let state = ctx.processes.addr_space_state(pid)?;
+        let argv = read_argv(pid);
+        // An exec keeps the pid but starts another program.
+        let is_open = state
+            .lock()
+            .await
+            .random
+            .as_ref()
+            .is_some_and(|stream| stream.argv == argv);
+        if !is_open {
+            let cwd = sandbox_cwd(ctx, pid).await;
+            let stream = self.open(lineage(&ctx.processes, pid), argv, &cwd);
+            state.lock().await.random = Some(stream);
+        }
+
+        let mut state = state.lock().await;
+        let stream = state.random.as_mut()?;
+        Some(f(&mut stream.rng))
+    }
+}
+
+fn extend_lineage(lineage: u64, argv: &[u8]) -> u64 {
+    fnv1a(&[&lineage.to_le_bytes(), argv])
+}
+
+/// The commands that launched `pid`. Ancestors count neither repeats nor
+/// directories: a parent numbered by arrival would pass that order on to its
+/// jobs, and a shell may change directory while its jobs run.
+fn lineage(processes: &ProcessIndex, pid: i32) -> u64 {
+    let mut commands: Vec<Vec<u8>> = std::iter::successors(processes.tracked_parent(pid), |&p| {
+        processes.tracked_parent(p)
+    })
+    .map(read_argv)
+    .collect();
+    // A fork is tracked only from its first notified syscall, so whether it
+    // shows up beside its parent is a matter of timing.
+    commands.dedup();
+    commands
+        .iter()
+        .fold(ROOT, |lineage, argv| extend_lineage(lineage, argv))
+}
+
+/// The directory `pid` believes it is in. The kernel's answer may name a COW
+/// upper directory, whose path is new on every run.
+async fn sandbox_cwd(ctx: &SupervisorCtx, pid: i32) -> PathBuf {
+    if let Some(cwd) = ctx.processes.virtual_cwd(pid) {
+        return cwd;
+    }
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
+    #[cfg(feature = "cow")]
+    if let Some(cow) = ctx.cow.lock().await.branch.as_ref() {
+        if let Ok(rel) = cwd.strip_prefix(cow.upper_dir()) {
+            return cow.workdir().join(rel);
+        }
+    }
+    cwd
+}
+
+fn read_argv(pid: i32) -> Vec<u8> {
+    std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default()
+}
 
 /// Maximum bytes to fill in a single getrandom() interception.
 /// 1 MiB covers all practical use cases (OpenSSL init, key generation, etc.).
@@ -47,27 +166,22 @@ pub(crate) fn handle_getrandom(
 /// 1 MiB is generous — most programs read ≤256 bytes for seeding.
 const RANDOM_MEMFD_SIZE: usize = 1 << 20; // 1 MiB
 
-/// Handle openat targeting /dev/urandom or /dev/random.
-///
-/// When `random_seed` is active, we intercept opens of these device files and
-/// replace them with a memfd filled with deterministic PRNG bytes. The child
-/// sees a normal readable fd and gets seeded data instead of real entropy.
+pub(crate) fn is_random_device(open: &crate::seccomp::notif::OpenRequest) -> bool {
+    matches!(open.target_str(), Some("/dev/urandom" | "/dev/random"))
+}
+
+/// Answer an open of a random device with a memfd of seeded bytes.
 pub(crate) fn handle_random_open(
     open: &crate::seccomp::notif::OpenRequest,
     rng: &mut ChaCha8Rng,
-) -> Option<NotifAction> {
-    let path = open.target_str()?;
-    if path != "/dev/urandom" && path != "/dev/random" {
-        return None;
-    }
-
+) -> NotifAction {
     // Create a memfd filled with deterministic PRNG bytes.
     let memfd = match syscall::memfd_create(
         "sandlock-random",
         (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as u32,
     ) {
         Ok(fd) => fd,
-        Err(_) => return Some(NotifAction::Continue),
+        Err(_) => return NotifAction::Continue,
     };
 
     let raw = memfd.as_raw_fd();
@@ -77,7 +191,7 @@ pub(crate) fn handle_random_open(
         rng.fill_bytes(&mut buf);
         if file.write_all(&buf).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
             std::mem::forget(file);
-            return Some(NotifAction::Continue);
+            return NotifAction::Continue;
         }
         std::mem::forget(file);
     }
@@ -88,16 +202,18 @@ pub(crate) fn handle_random_open(
     unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, seals) };
 
     // Move the OwnedFd into InjectFdSend — send_response will close it after the ioctl.
-    Some(NotifAction::InjectFdSend {
+    NotifAction::InjectFdSend {
         srcfd: memfd,
         newfd_flags: crate::seccomp::notif::open_newfd_flags(open.args.flags),
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{extend_lineage, RandomStreams, ROOT};
     use rand::{RngCore, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+    use std::path::Path;
 
     #[test]
     fn test_rng_is_deterministic() {
@@ -110,5 +226,38 @@ mod tests {
         rng2.fill_bytes(&mut buf2);
 
         assert_eq!(buf1, buf2);
+    }
+
+    fn first_bytes(streams: &mut RandomStreams, lineage: u64, argv: &str, cwd: &str) -> u64 {
+        streams
+            .open(lineage, argv.into(), Path::new(cwd))
+            .rng
+            .next_u64()
+    }
+
+    #[test]
+    fn streams_do_not_depend_on_start_order() {
+        let mut forward = RandomStreams::new(42);
+        let mut backward = RandomStreams::new(42);
+        let a = first_bytes(&mut forward, ROOT, "make all", "/a");
+        let b = first_bytes(&mut forward, ROOT, "make all", "/b");
+        let c = first_bytes(&mut forward, ROOT, "make doc", "/b");
+        assert_eq!(c, first_bytes(&mut backward, ROOT, "make doc", "/b"));
+        assert_eq!(b, first_bytes(&mut backward, ROOT, "make all", "/b"));
+        assert_eq!(a, first_bytes(&mut backward, ROOT, "make all", "/a"));
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+    }
+
+    #[test]
+    fn same_command_gets_new_bytes_per_run_and_parent() {
+        let mut streams = RandomStreams::new(42);
+        let recipe = extend_lineage(ROOT, b"sh recipe");
+        let first = first_bytes(&mut streams, ROOT, "mktemp", "/");
+        let second = first_bytes(&mut streams, ROOT, "mktemp", "/");
+        let nested = first_bytes(&mut streams, recipe, "mktemp", "/");
+        assert_ne!(first, second);
+        assert_ne!(first, nested);
+        assert_ne!(second, nested);
     }
 }

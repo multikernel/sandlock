@@ -403,11 +403,15 @@ pub(crate) fn build_dispatch_table(
             let notif_fd = cx.notif_fd;
             async move {
                 let mut tr = sup.time_random.lock().await;
-                if let Some(ref mut rng) = tr.random_state {
-                    crate::random::handle_getrandom(&notif, rng, notif_fd)
-                } else {
-                    NotifAction::Continue
-                }
+                let Some(streams) = tr.random_streams.as_mut() else {
+                    return NotifAction::Continue;
+                };
+                streams
+                    .with_rng(&sup, notif.pid as i32, |rng| {
+                        crate::random::handle_getrandom(&notif, rng, notif_fd)
+                    })
+                    .await
+                    .unwrap_or(NotifAction::Continue)
             }
         });
     }
@@ -423,17 +427,22 @@ pub(crate) fn build_dispatch_table(
             let __sup = Arc::clone(ctx);
             table.register(nr, move |cx: &HandlerCtx| {
                 let sup = Arc::clone(&__sup);
+                let pid = cx.notif.pid as i32;
                 let open = cx.open();
                 async move {
-                    let Some(open) = open else {
+                    let Some(open) = open.filter(|o| crate::random::is_random_device(o)) else {
                         return NotifAction::Continue;
                     };
                     let mut tr = sup.time_random.lock().await;
-                    match tr.random_state.as_mut() {
-                        Some(rng) => crate::random::handle_random_open(&open, rng)
-                            .unwrap_or(NotifAction::Continue),
-                        None => NotifAction::Continue,
-                    }
+                    let Some(streams) = tr.random_streams.as_mut() else {
+                        return NotifAction::Continue;
+                    };
+                    streams
+                        .with_rng(&sup, pid, |rng| {
+                            crate::random::handle_random_open(&open, rng)
+                        })
+                        .await
+                        .unwrap_or(NotifAction::Continue)
                 }
             });
         }
