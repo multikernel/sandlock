@@ -87,6 +87,13 @@ pub(super) async fn connect_on_behalf(
         let proxy = ns
             .http_acl_addr
             .filter(|_| dest_port.map_or(false, |p| ns.http_acl_ports.contains(&p)));
+        if proxy.is_none() {
+            if let Some(proxy_addr) = ns.http_acl_addr {
+                if ip == proxy_addr.ip() && dest_port == Some(proxy_addr.port()) {
+                    return NotifAction::Errno(ECONNREFUSED);
+                }
+            }
+        }
         let remap_port = if ctx.policy.features.port_remap && ip.is_loopback() {
             dest_port.and_then(|p| ns.port_map.get_real(protocol, p))
         } else {
@@ -106,21 +113,41 @@ pub(super) async fn connect_on_behalf(
             NotifAction::native(move || {
                 // Record the original destination before connect so the proxy
                 // cannot receive the connection before its mapping is available.
-                if plan.record_orig_dest {
+                let recorded_key = if plan.record_orig_dest {
                     let Some(orig_port) = dest_port else {
                         return NotifAction::Errno(ECONNREFUSED);
                     };
-                    if let Some(ref map) = orig_dest_map {
-                        record_orig_dest(
-                            map,
-                            dup_fd.as_raw_fd(),
-                            sockaddr_is_ipv6(&addr_bytes),
-                            ip,
-                            orig_port,
-                        );
+                    let Some(proxy_addr) = proxy else {
+                        return NotifAction::Errno(ECONNREFUSED);
+                    };
+                    let Some(ref map) = orig_dest_map else {
+                        return NotifAction::Errno(ECONNREFUSED);
+                    };
+                    match record_orig_dest(
+                        map,
+                        dup_fd.as_raw_fd(),
+                        sockaddr_is_ipv6(&addr_bytes),
+                        proxy_addr,
+                        ip,
+                        orig_port,
+                    ) {
+                        Some(key) => Some(key),
+                        None => return NotifAction::Errno(ECONNREFUSED),
+                    }
+                } else {
+                    None
+                };
+                let action = connect_dup(dup_fd.as_raw_fd(), &plan.addr);
+                if let (Some(key), Some(ref map), NotifAction::Errno(err)) =
+                    (recorded_key, &orig_dest_map, &action)
+                {
+                    if *err != libc::EINPROGRESS {
+                        if let Ok(mut m) = map.write() {
+                            m.remove(&key);
+                        }
                     }
                 }
-                connect_dup(dup_fd.as_raw_fd(), &plan.addr)
+                action
             })
         })
         .held_if(held)
@@ -252,18 +279,19 @@ fn plan_connect_target(
 }
 
 /// Execute-phase helper for a proxy redirect: bind an ephemeral local address
-/// on `fd` (port 0, any address) and read it back with getsockname(), then
-/// record (local addr, original destination (IP, port)) so the proxy can
-/// verify the intended destination of the connection it is about to receive.
-/// Failures are silent, matching the prior behavior: a missed mapping degrades
-/// the proxy's view of one connection, it does not block the connect.
+/// on `fd` (if not already bound) and read it back with getsockname(), then
+/// normalize the key to match the peer address observed by the proxy listener
+/// and record `(local_addr, (orig_ip, orig_port))`. Returns `None` on failure
+/// so the caller fails closed rather than opening an unverified proxy channel.
 fn record_orig_dest(
     map: &crate::transparent_proxy::OrigDestMap,
     fd: RawFd,
     is_ipv6: bool,
+    proxy_addr: std::net::SocketAddr,
     orig_ip: IpAddr,
     orig_port: u16,
-) {
+) -> Option<std::net::SocketAddr> {
+    let proxy_ip = proxy_addr.ip();
     let local_addr = if is_ipv6 {
         let mut bind_sa6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
         // port 0 + IN6ADDR_ANY = kernel picks the ephemeral port.
@@ -286,15 +314,35 @@ fn record_orig_dest(
             )
         };
         if gs_ret != 0 {
-            return;
+            return None;
         }
         let local_port = u16::from_be(local_sa6.sin6_port);
-        let local_ip = Ipv6Addr::from(local_sa6.sin6_addr.s6_addr);
-        std::net::SocketAddr::V6(std::net::SocketAddrV6::new(local_ip, local_port, 0, 0))
+        if local_port == 0 {
+            return None;
+        }
+        let raw_ip = Ipv6Addr::from(local_sa6.sin6_addr.s6_addr);
+        let mapped_ip = match IpAddr::V6(raw_ip).to_canonical() {
+            IpAddr::V4(v4) => {
+                if v4.is_unspecified() {
+                    proxy_ip
+                } else {
+                    IpAddr::V4(v4)
+                }
+            }
+            IpAddr::V6(v6) if v6.is_unspecified() => proxy_ip,
+            other => other,
+        };
+        std::net::SocketAddr::new(mapped_ip, local_port)
     } else {
         let mut bind_sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        // port 0 + INADDR_ANY = kernel picks the ephemeral port.
+        // Bind loopback explicitly when unbound so getsockname() matches the
+        // peer address accepted by the 127.0.0.1 proxy listener.
         bind_sa.sin_family = libc::AF_INET as u16;
+        let bind_v4 = match proxy_ip {
+            IpAddr::V4(p4) => p4,
+            IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
+        };
+        bind_sa.sin_addr.s_addr = u32::from_ne_bytes(bind_v4.octets());
         unsafe {
             libc::bind(
                 fd,
@@ -313,14 +361,25 @@ fn record_orig_dest(
             )
         };
         if gs_ret != 0 {
-            return;
+            return None;
         }
         let local_port = u16::from_be(local_sa.sin_port);
-        let local_ip = Ipv4Addr::from(u32::from_be(local_sa.sin_addr.s_addr));
-        std::net::SocketAddr::V4(std::net::SocketAddrV4::new(local_ip, local_port))
+        if local_port == 0 {
+            return None;
+        }
+        let raw_ip = Ipv4Addr::from(u32::from_be(local_sa.sin_addr.s_addr));
+        let mapped_ip = if raw_ip.is_unspecified() {
+            proxy_ip
+        } else {
+            IpAddr::V4(raw_ip)
+        };
+        std::net::SocketAddr::new(mapped_ip, local_port)
     };
     if let Ok(mut m) = map.write() {
         m.insert(local_addr, (orig_ip, orig_port));
+        Some(local_addr)
+    } else {
+        None
     }
 }
 

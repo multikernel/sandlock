@@ -1454,7 +1454,34 @@ async fn test_http_off_port_host_header_blocked() {
     let out = temp_file("offport-host");
     let secret_file = temp_file("offport-secret");
     std::fs::write(&secret_file, "sk-offport-secret\n").unwrap();
-    let (port_a, srv_a, captured_a) = spawn_capturing_http_server();
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let captured_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_a = Arc::clone(&captured_a);
+    let srv_a = thread::spawn(move || {
+        for _ in 0..3 {
+            if let Ok((mut stream, _)) = listener_a.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.to_lowercase().starts_with("authorization:") {
+                        auth = line.split_once(':').map(|(_, v)| v.trim().to_string());
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                cap_a.lock().unwrap().push(auth);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+    });
 
     let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
     let port_c = listener_c.local_addr().unwrap().port();
@@ -1492,22 +1519,48 @@ async fn test_http_off_port_host_header_blocked() {
     let script = format!(
         concat!(
             "import socket\n",
-            "def send(host_hdr):\n",
-            "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
-            "    s.bind(('127.0.0.1', 0))\n",
-            "    s.connect(('127.0.0.1', {port_a}))\n",
-            "    s.sendall(f'GET /api/check HTTP/1.1\\r\\nHost: {{host_hdr}}\\r\\nConnection: close\\r\\n\\r\\n'.encode())\n",
-            "    data = b''\n",
+            "def recv_one(s):\n",
+            "    buf = b''\n",
             "    while True:\n",
             "        chunk = s.recv(4096)\n",
             "        if not chunk:\n",
             "            break\n",
-            "        data += chunk\n",
+            "        buf += chunk\n",
+            "        if b'\\r\\n\\r\\n' in buf:\n",
+            "            head, body = buf.split(b'\\r\\n\\r\\n', 1)\n",
+            "            cl = 0\n",
+            "            for ln in head.decode(errors='replace').split('\\r\\n'):\n",
+            "                if ln.lower().startswith('content-length:'):\n",
+            "                    cl = int(ln.split(':', 1)[1].strip())\n",
+            "            if len(body) >= cl:\n",
+            "                break\n",
+            "    return buf.decode(errors='replace').splitlines()[0]\n",
+            "def send(host_hdr, prebind=True):\n",
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "    if prebind:\n",
+            "        s.bind(('127.0.0.1', 0))\n",
+            "    s.connect(('127.0.0.1', {port_a}))\n",
+            "    s.sendall(f'GET /api/check HTTP/1.1\\r\\nHost: {{host_hdr}}\\r\\nConnection: close\\r\\n\\r\\n'.encode())\n",
+            "    line = recv_one(s)\n",
             "    s.close()\n",
-            "    return data.decode(errors='replace').splitlines()[0]\n",
-            "r_ok = send('127.0.0.1:{port_a}')\n",
-            "r_off = send('127.0.0.1:{port_c}')\n",
-            "open('{out}', 'w').write(r_ok + '||' + r_off)\n",
+            "    return line\n",
+            "r_ok = send('127.0.0.1:{port_a}', True)\n",
+            "r_off = send('127.0.0.1:{port_c}', True)\n",
+            "r_unbound_ok = send('127.0.0.1:{port_a}', False)\n",
+            "r_unbound_off = send('127.0.0.1:{port_c}', False)\n",
+            "ska = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "ska.connect(('127.0.0.1', {port_a}))\n",
+            "ska.sendall(b'GET /api/check HTTP/1.1\\r\\nHost: 127.0.0.1:{port_a}\\r\\n\\r\\n')\n",
+            "r_ka1 = recv_one(ska)\n",
+            "ska.sendall(b'GET /api/check HTTP/1.1\\r\\nHost: 127.0.0.1:{port_c}\\r\\nConnection: close\\r\\n\\r\\n')\n",
+            "r_ka2_off = recv_one(ska)\n",
+            "ska.close()\n",
+            "s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n",
+            "s6.connect(('::ffff:127.0.0.1', {port_a}))\n",
+            "s6.sendall(b'GET /api/check HTTP/1.1\\r\\nHost: 127.0.0.1:{port_c}\\r\\nConnection: close\\r\\n\\r\\n')\n",
+            "r_v6_off = recv_one(s6)\n",
+            "s6.close()\n",
+            "open('{out}', 'w').write('||'.join([r_ok, r_off, r_unbound_ok, r_unbound_off, r_ka1, r_ka2_off, r_v6_off]))\n",
         ),
         port_a = port_a,
         port_c = port_c,
@@ -1527,16 +1580,42 @@ async fn test_http_off_port_host_header_blocked() {
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&secret_file);
 
-    let mut parts = content.split("||");
-    let r_ok = parts.next().unwrap_or_default();
-    let r_off = parts.next().unwrap_or_default();
+    let parts: Vec<&str> = content.split("||").collect();
+    assert_eq!(parts.len(), 7, "unexpected output: {content}");
     assert!(
-        r_ok.starts_with("HTTP/1.1 200"),
-        "matching port failed: {r_ok}"
+        parts[0].starts_with("HTTP/1.1 200"),
+        "matching port failed: {}",
+        parts[0]
     );
     assert!(
-        r_off.starts_with("HTTP/1.1 403"),
-        "off-port must return 403: {r_off}"
+        parts[1].starts_with("HTTP/1.1 403"),
+        "prebound off-port must return 403: {}",
+        parts[1]
+    );
+    assert!(
+        parts[2].starts_with("HTTP/1.1 200"),
+        "unbound matching port failed: {}",
+        parts[2]
+    );
+    assert!(
+        parts[3].starts_with("HTTP/1.1 403"),
+        "unbound off-port must return 403: {}",
+        parts[3]
+    );
+    assert!(
+        parts[4].starts_with("HTTP/1.1 200"),
+        "keep-alive req1 failed: {}",
+        parts[4]
+    );
+    assert!(
+        parts[5].starts_with("HTTP/1.1 403"),
+        "keep-alive off-port req2 must return 403: {}",
+        parts[5]
+    );
+    assert!(
+        parts[6].starts_with("HTTP/1.1 403"),
+        "v6 dual-stack off-port must return 403: {}",
+        parts[6]
     );
     assert_eq!(
         hits_c.load(Ordering::SeqCst),
@@ -1544,7 +1623,11 @@ async fn test_http_off_port_host_header_blocked() {
         "off-port listener must not be contacted"
     );
     assert_eq!(
-        captured_a.lock().unwrap().as_deref(),
-        Some("Bearer sk-offport-secret")
+        captured_a.lock().unwrap().as_slice(),
+        &[
+            Some("Bearer sk-offport-secret".to_string()),
+            Some("Bearer sk-offport-secret".to_string()),
+            Some("Bearer sk-offport-secret".to_string()),
+        ]
     );
 }

@@ -185,18 +185,11 @@ impl AclService {
 
     async fn verify_host(
         &self,
-        client_addr: &SocketAddr,
+        orig_dest: Option<(IpAddr, u16)>,
         claimed_host: &str,
         claimed_port: u16,
-    ) -> Result<Option<u16>, ()> {
-        let orig_dest = {
-            let map = self.orig_dest.read().unwrap_or_else(|e| e.into_inner());
-            map.get(client_addr).copied()
-        };
-        let (orig_ip, orig_port) = match orig_dest {
-            Some(dest) => dest,
-            None => return Ok(None),
-        };
+    ) -> Result<u16, ()> {
+        let (orig_ip, orig_port) = orig_dest.ok_or(())?;
         if claimed_port != orig_port {
             return Err(());
         }
@@ -206,22 +199,24 @@ impl AclService {
             .unwrap_or(claimed_host);
         if let Ok(ip) = bare_host.parse::<IpAddr>() {
             return if ip == orig_ip {
-                Ok(Some(orig_port))
+                Ok(orig_port)
             } else {
                 Err(())
             };
         }
         match self.resolve_cached(bare_host).await {
-            Some(ips) if ips.iter().any(|ip| *ip == orig_ip) => Ok(Some(orig_port)),
+            Some(ips) if ips.iter().any(|ip| *ip == orig_ip) => Ok(orig_port),
             _ => Err(()),
         }
     }
 
     /// Handle one request. `scheme` is "https" for the MITM path, "http" for plaintext.
+    /// `orig_dest` is bound once per accepted TCP connection so HTTP/1.1 keep-alive
+    /// requests share the verified destination and unmapped connections fail closed.
     pub(crate) async fn handle(
         &self,
-        client_addr: SocketAddr,
         scheme: &str,
+        orig_dest: Option<(IpAddr, u16)>,
         req: Request<hyper::body::Incoming>,
     ) -> Response<BoxBody<Bytes, BoxError>> {
         let method = req.method().as_str().to_string();
@@ -235,9 +230,6 @@ impl AclService {
         let authority = match request_authority(req.uri(), req.headers(), scheme) {
             Ok(a) => a,
             Err(()) => {
-                if let Ok(mut m) = self.orig_dest.write() {
-                    m.remove(&client_addr);
-                }
                 return text_response(
                     StatusCode::FORBIDDEN,
                     "Blocked by sandlock: missing, malformed, or mismatched request host",
@@ -248,21 +240,15 @@ impl AclService {
         let claimed_port = authority.port_u16().unwrap_or_else(|| default_port(scheme));
         let path = req.uri().path().to_string();
 
-        let verified_port = match self.verify_host(&client_addr, &host, claimed_port).await {
+        let verified_port = match self.verify_host(orig_dest, &host, claimed_port).await {
             Ok(port) => port,
             Err(()) => {
-                if let Ok(mut m) = self.orig_dest.write() {
-                    m.remove(&client_addr);
-                }
                 return text_response(
                     StatusCode::FORBIDDEN,
                     "Blocked by sandlock: Host header does not match connection destination",
                 );
             }
         };
-        if let Ok(mut m) = self.orig_dest.write() {
-            m.remove(&client_addr);
-        }
 
         let allowed = http_acl_check(&self.allow, &self.deny, &method, &host, &path);
 
@@ -318,8 +304,7 @@ impl AclService {
             .map(|p| p.as_str())
             .unwrap_or("/")
             .to_string();
-        let target_port = verified_port.unwrap_or(claimed_port);
-        let upstream_authority = format_upstream_authority(&host, target_port, scheme);
+        let upstream_authority = format_upstream_authority(&host, verified_port, scheme);
         parts.uri = match format!("{scheme}://{upstream_authority}{pq}").parse() {
             Ok(u) => u,
             Err(_) => {
