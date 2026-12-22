@@ -236,6 +236,10 @@ pub struct SandboxBuilder {
     #[cfg_attr(feature = "cli", clap(skip))]
     pub policy_fn: Option<crate::policy_fn::PolicyFn>,
 
+    // Read-only virtual filesystems: never a CLI flag.
+    #[cfg_attr(feature = "cli", clap(skip))]
+    pub vfs_mounts: Vec<crate::vfs::VfsMount>,
+
     // Sandbox instance name: stored for transfer into the Sandbox at build time.
     #[cfg_attr(feature = "cli", clap(skip))]
     pub name: Option<String>,
@@ -329,6 +333,7 @@ impl Default for SandboxBuilder {
             user: None,
             protection_policy: ProtectionPolicy::default(),
             policy_fn: None,
+            vfs_mounts: Vec::new(),
             name: None,
             registration: true,
             mode: None,
@@ -397,6 +402,7 @@ impl Clone for SandboxBuilder {
             user: self.user,
             protection_policy: self.protection_policy.clone(),
             policy_fn: self.policy_fn.clone(),
+            vfs_mounts: self.vfs_mounts.clone(),
             name: self.name.clone(),
             registration: self.registration,
             mode: self.mode.clone(),
@@ -883,6 +889,39 @@ impl SandboxBuilder {
         self
     }
 
+    /// Mount a read-only virtual filesystem at `path`, an absolute guest path.
+    ///
+    /// Every `open`, `stat`, `access`, `readlink` and directory listing of a
+    /// path under it is answered by `vfs`, before the kernel would see it: the
+    /// mount needs no `fs_read` grant, and the guest sees nothing of whatever
+    /// the host has at `path`. Writes fail with `EROFS`. The innermost mount
+    /// wins where mounts nest. See [`crate::vfs`].
+    pub fn vfs_mount(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+        vfs: Arc<dyn crate::vfs::Vfs>,
+    ) -> Self {
+        self.vfs_mounts.push(crate::vfs::VfsMount {
+            path: path.into(),
+            vfs,
+        });
+        self
+    }
+
+    /// Mount a fixed set of files at `path`, keyed by path relative to it.
+    /// Shorthand for [`Self::vfs_mount`] with a [`crate::vfs::MemVfs`].
+    pub fn vfs_files<P, B>(
+        self,
+        path: impl Into<std::path::PathBuf>,
+        files: impl IntoIterator<Item = (P, B)>,
+    ) -> Self
+    where
+        P: AsRef<std::path::Path>,
+        B: Into<Vec<u8>>,
+    {
+        self.vfs_mount(path, Arc::new(crate::vfs::MemVfs::from_files(files)))
+    }
+
     /// Run the sandboxed process as `uid`/`gid` via a single-entry user
     /// namespace map (no host privilege required).
     ///
@@ -1247,6 +1286,23 @@ impl SandboxBuilder {
             pf.approvable_net_allow = rules;
         }
 
+        let mut vfs_paths = std::collections::HashSet::new();
+        for mount in &self.vfs_mounts {
+            crate::vfs::validate_mount_path(&mount.path).map_err(SandboxError::Invalid)?;
+            if !vfs_paths.insert(&mount.path) {
+                return Err(SandboxError::Invalid(format!(
+                    "vfs mount {}: mounted twice",
+                    mount.path.display()
+                )));
+            }
+        }
+        if self.no_supervisor && !self.vfs_mounts.is_empty() {
+            return Err(SandboxError::Invalid(
+                "vfs mounts are served by the supervisor and cannot be used with no_supervisor"
+                    .into(),
+            ));
+        }
+
         // Parse --net-deny rules, expanded the same way.
         let mut net_deny: Vec<NetDeny> = Vec::new();
         for s in self.net_deny {
@@ -1318,6 +1374,7 @@ impl SandboxBuilder {
             no_supervisor: self.no_supervisor,
             user: self.user,
             policy_fn,
+            vfs_mounts: self.vfs_mounts,
             name: self.name,
             registration: self.registration,
             mode: self.mode,

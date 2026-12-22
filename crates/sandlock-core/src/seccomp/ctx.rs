@@ -44,4 +44,6 @@ pub struct SupervisorCtx {
     /// Orders deferred work's writes to child memory against the freezes
     /// that read it: exec and checkpoint.
     pub(crate) mem_gate: super::gate::MemGate,
+    /// Read-only virtual filesystem mounts, when the policy has any.
+    pub(crate) vfs: Option<Arc<crate::vfs::VfsState>>,
 }

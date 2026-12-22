@@ -2964,3 +2964,72 @@ async fn test_chroot_create_uses_the_callers_mode_and_umask() {
     }
     cleanup_rootfs(&rootfs);
 }
+
+/// A VFS mount answers inside a chroot too, ahead of the chroot handler, and
+/// lists from the mount rather than the (absent) rootfs directory.
+#[tokio::test]
+async fn test_chroot_vfs_mount_is_served() {
+    let rootfs = build_test_rootfs("vfs");
+    let policy = minimal_exec_policy(&rootfs)
+        .vfs_files(
+            "/data",
+            [("a.txt", b"vfs-a\n".to_vec()), ("sub/b", b"b".to_vec())],
+        )
+        .build()
+        .unwrap();
+    for (cmd, want) in [
+        (["rootfs-helper", "cat", "/data/a.txt"], vec!["vfs-a"]),
+        (["rootfs-helper", "ls", "/data"], vec!["a.txt", "sub"]),
+        (["rootfs-helper", "ls", "/data/sub"], vec!["b"]),
+    ] {
+        match policy.clone().run(&cmd).await {
+            Ok(r) => {
+                assert!(r.success(), "{cmd:?}: {}", r.stderr_str().unwrap_or(""));
+                let out = r.stdout_str().unwrap_or("");
+                for name in want {
+                    assert!(out.contains(name), "{cmd:?}: {out:?}");
+                }
+                assert!(!out.contains("rootfs-helper"), "{cmd:?}: {out:?}");
+            }
+            Err(e) => eprintln!("Chroot test skipped: {}", e),
+        }
+    }
+    cleanup_rootfs(&rootfs);
+}
+
+/// Under chroot the deny is enforced by the chroot handler, which runs after
+/// the VFS layer; the layer must apply it itself.
+#[tokio::test]
+async fn test_chroot_vfs_mount_honors_fs_deny() {
+    let rootfs = build_test_rootfs("vfs-deny");
+    let policy = minimal_exec_policy(&rootfs)
+        .fs_deny("/data/secret")
+        .vfs_files(
+            "/data",
+            [
+                ("secret", b"hidden\n".to_vec()),
+                ("open", b"shown\n".to_vec()),
+            ],
+        )
+        .build()
+        .unwrap();
+    match policy
+        .clone()
+        .run(&["rootfs-helper", "cat", "/data/secret"])
+        .await
+    {
+        Ok(r) => {
+            assert!(!r.success());
+            assert!(!r.stdout_str().unwrap_or("").contains("hidden"));
+        }
+        Err(e) => eprintln!("Chroot test skipped: {}", e),
+    }
+    if let Ok(r) = policy
+        .clone()
+        .run(&["rootfs-helper", "cat", "/data/open"])
+        .await
+    {
+        assert_eq!(r.stdout_str().unwrap_or(""), "shown");
+    }
+    cleanup_rootfs(&rootfs);
+}

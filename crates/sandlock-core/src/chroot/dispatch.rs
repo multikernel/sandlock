@@ -216,7 +216,8 @@ impl ChrootCtx<'_> {
     /// Inverse: given a host path, return the virtual path.
     /// Checks mount targets first, then falls back to chroot root.
     fn host_to_virtual(&self, host_path: &Path) -> Option<PathBuf> {
-        crate::chroot::resolve::host_to_virtual(self.root, self.mounts, host_path)
+        crate::vfs::host_to_guest(host_path)
+            .or_else(|| crate::chroot::resolve::host_to_virtual(self.root, self.mounts, host_path))
     }
 }
 

@@ -1320,7 +1320,7 @@ class _NativePolicy:
         # Managed outside _build_from_policy:
         "notif_policy",
         # Runtime-only kwargs — not sent to FFI:
-        "name", "policy_fn", "init_fn", "work_fn",
+        "name", "policy_fn", "init_fn", "work_fn", "vfs_mounts",
     }
 
     @staticmethod
@@ -1452,6 +1452,9 @@ class _NativePolicy:
             b = _b_no_coredump(b, True)
         if policy.deterministic_dirs:
             b = _b_deterministic_dirs(b, True)
+        if policy.vfs_mounts:
+            from . import _vfs_ffi
+            b = _vfs_ffi.mount_all(b, policy.vfs_mounts)
 
         # Landlock protection opt-out. The C ABI setters use move-semantics
         # and return the (possibly relocated) builder pointer — mirror that
