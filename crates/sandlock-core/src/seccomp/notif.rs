@@ -4224,6 +4224,34 @@ mod tests {
     }
 
     #[test]
+    fn rule_in_v4_mapped_form_matches_the_v4_destination() {
+        // Destinations are canonicalized to V4 before matching, so a rule
+        // left in V6 form would never match and a deny would fail open.
+        use crate::network::IpCidr;
+        let rule = || {
+            vec![(
+                IpCidr::parse("::ffff:169.254.169.254").unwrap(),
+                PortAllow::Any,
+            )]
+        };
+        let deny = NetworkPolicy::DenyList {
+            cidrs: rule(),
+            any_ip_ports: HashSet::new(),
+            deny_all: false,
+        };
+        let allow = NetworkPolicy::AllowList {
+            per_ip: HashMap::new(),
+            cidrs: rule(),
+            any_ip_ports: HashSet::new(),
+        };
+        for dest in ["169.254.169.254", "::ffff:169.254.169.254"] {
+            let dest = dest.parse().unwrap();
+            assert!(!deny.allows(dest, 80));
+            assert!(allow.allows(dest, 80));
+        }
+    }
+
+    #[test]
     fn allowlist_accepts_v4_mapped_ipv6_form_of_allowed_ip() {
         // Mirror of the deny case: the mapped form is the same destination,
         // so a v4 allow entry must match it (per_ip and cidr paths both).
