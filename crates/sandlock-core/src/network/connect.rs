@@ -107,12 +107,16 @@ pub(super) async fn connect_on_behalf(
                 // Record the original destination before connect so the proxy
                 // cannot receive the connection before its mapping is available.
                 if plan.record_orig_dest {
+                    let Some(orig_port) = dest_port else {
+                        return NotifAction::Errno(ECONNREFUSED);
+                    };
                     if let Some(ref map) = orig_dest_map {
                         record_orig_dest(
                             map,
                             dup_fd.as_raw_fd(),
                             sockaddr_is_ipv6(&addr_bytes),
                             ip,
+                            orig_port,
                         );
                     }
                 }
@@ -168,7 +172,7 @@ struct ConnectPlan {
     /// Sockaddr bytes to connect to: the child's original destination, the
     /// HTTP ACL proxy, or the original with a remapped loopback port.
     addr: Vec<u8>,
-    /// Record (local addr, original dest IP) before connecting so the proxy
+    /// Record (local addr, original (dest IP, dest port)) before connecting so the proxy
     /// can resolve the intended destination (redirect only).
     record_orig_dest: bool,
 }
@@ -249,15 +253,16 @@ fn plan_connect_target(
 
 /// Execute-phase helper for a proxy redirect: bind an ephemeral local address
 /// on `fd` (port 0, any address) and read it back with getsockname(), then
-/// record (local addr, original destination IP) so the proxy can resolve the
-/// intended destination of the connection it is about to receive. Failures
-/// are silent, matching the prior behavior: a missed mapping degrades the
-/// proxy's view of one connection, it does not block the connect.
+/// record (local addr, original destination (IP, port)) so the proxy can
+/// verify the intended destination of the connection it is about to receive.
+/// Failures are silent, matching the prior behavior: a missed mapping degrades
+/// the proxy's view of one connection, it does not block the connect.
 fn record_orig_dest(
     map: &crate::transparent_proxy::OrigDestMap,
     fd: RawFd,
     is_ipv6: bool,
     orig_ip: IpAddr,
+    orig_port: u16,
 ) {
     let local_addr = if is_ipv6 {
         let mut bind_sa6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
@@ -315,7 +320,7 @@ fn record_orig_dest(
         std::net::SocketAddr::V4(std::net::SocketAddrV4::new(local_ip, local_port))
     };
     if let Ok(mut m) = map.write() {
-        m.insert(local_addr, orig_ip);
+        m.insert(local_addr, (orig_ip, orig_port));
     }
 }
 

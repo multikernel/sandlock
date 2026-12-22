@@ -251,4 +251,143 @@ mod tests {
             "body: {resp}"
         );
     }
+
+    #[tokio::test]
+    async fn http_proxy_blocks_off_port_host_and_preserves_matching_port() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpSocket};
+
+        use crate::credential::{AuthShape, InjectRule, OnExistingHeader, SecretString};
+        use crate::http::HttpRule;
+
+        let allowed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+        let allowed_port = allowed_listener.local_addr().unwrap().port();
+        let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured_auth);
+        let srv_a = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = allowed_listener.accept().await {
+                let (rd, mut wr) = stream.split();
+                let mut reader = BufReader::new(rd);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                        if let Some((_, v)) = line.split_once(':') {
+                            *cap_clone.lock().unwrap() = Some(v.trim().to_string());
+                        }
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = wr
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nFROM_A",
+                    )
+                    .await;
+            }
+        });
+
+        let off_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind C");
+        let off_port = off_listener.local_addr().unwrap().port();
+        let off_hits = Arc::new(AtomicUsize::new(0));
+        let off_hits_clone = Arc::clone(&off_hits);
+        let srv_c = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = off_listener.accept().await {
+                off_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nFROM_C",
+                    )
+                    .await;
+            }
+        });
+
+        let inject = Arc::new(vec![InjectRule {
+            name: "tok".into(),
+            matcher: HttpRule::parse("GET 127.0.0.1/api/*").unwrap(),
+            auth: AuthShape::Bearer,
+            secret: Arc::new(SecretString::new(b"SYNTH_SECRET_000".to_vec())),
+            on_existing: OnExistingHeader::Replace,
+        }]);
+        let handle = super::spawn_transparent_proxy(
+            vec![HttpRule::parse("GET 127.0.0.1/api/*").unwrap()],
+            vec![],
+            inject,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("proxy spawns");
+
+        // 1. Off-port Host header must be rejected with 403 and never reach off_port or inject secret.
+        let sock_off = TcpSocket::new_v4().expect("socket");
+        sock_off
+            .bind("127.0.0.1:0".parse().unwrap())
+            .expect("bind local");
+        let local_off = sock_off.local_addr().expect("local addr");
+        handle
+            .orig_dest
+            .write()
+            .unwrap()
+            .insert(local_off, (IpAddr::V4(Ipv4Addr::LOCALHOST), allowed_port));
+        let mut stream_off = sock_off.connect(handle.addr).await.expect("connect proxy");
+        let req_off = format!(
+            "GET /api/check HTTP/1.1\r\nHost: 127.0.0.1:{off_port}\r\nConnection: close\r\n\r\n"
+        );
+        stream_off
+            .write_all(req_off.as_bytes())
+            .await
+            .expect("write");
+        let mut buf_off = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream_off.read_to_end(&mut buf_off))
+            .await
+            .expect("timeout")
+            .expect("read");
+        let resp_off = String::from_utf8_lossy(&buf_off);
+        assert!(resp_off.starts_with("HTTP/1.1 403"), "got: {resp_off}");
+        assert!(
+            resp_off.contains("Host header does not match connection destination"),
+            "got: {resp_off}"
+        );
+
+        // 2. Matching origin port must still pass through and receive injected Authorization header.
+        let sock_ok = TcpSocket::new_v4().expect("socket");
+        sock_ok
+            .bind("127.0.0.1:0".parse().unwrap())
+            .expect("bind local");
+        let local_ok = sock_ok.local_addr().expect("local addr");
+        handle
+            .orig_dest
+            .write()
+            .unwrap()
+            .insert(local_ok, (IpAddr::V4(Ipv4Addr::LOCALHOST), allowed_port));
+        let mut stream_ok = sock_ok.connect(handle.addr).await.expect("connect proxy");
+        let req_ok = format!(
+            "GET /api/check HTTP/1.1\r\nHost: 127.0.0.1:{allowed_port}\r\nConnection: close\r\n\r\n"
+        );
+        stream_ok.write_all(req_ok.as_bytes()).await.expect("write");
+        let mut buf_ok = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream_ok.read_to_end(&mut buf_ok))
+            .await
+            .expect("timeout")
+            .expect("read");
+        let resp_ok = String::from_utf8_lossy(&buf_ok);
+        assert!(resp_ok.starts_with("HTTP/1.1 200"), "got: {resp_ok}");
+        assert!(resp_ok.ends_with("FROM_A"), "got: {resp_ok}");
+
+        srv_a.await.expect("srv_a");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        srv_c.abort();
+        assert_eq!(off_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            captured_auth.lock().unwrap().as_deref(),
+            Some("Bearer SYNTH_SECRET_000")
+        );
+    }
 }

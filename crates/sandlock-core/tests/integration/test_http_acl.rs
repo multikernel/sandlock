@@ -1443,3 +1443,108 @@ async fn test_http_observer_reports_empty_response_as_complete() {
     assert_eq!(*rec.ends.lock().unwrap(), vec![HttpEnd::Complete]);
     let _ = std::fs::remove_file(&out);
 }
+
+/// Off-port Host headers must be rejected with HTTP 403 and never dialed or
+/// given credentials by the transparent proxy.
+#[tokio::test]
+async fn test_http_off_port_host_header_blocked() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let out = temp_file("offport-host");
+    let secret_file = temp_file("offport-secret");
+    std::fs::write(&secret_file, "sk-offport-secret\n").unwrap();
+    let (port_a, srv_a, captured_a) = spawn_capturing_http_server();
+
+    let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_c = listener_c.local_addr().unwrap().port();
+    listener_c.set_nonblocking(true).unwrap();
+    let hits_c = Arc::new(AtomicUsize::new(0));
+    let hits_c_srv = Arc::clone(&hits_c);
+    let stop_c = Arc::new(AtomicBool::new(false));
+    let stop_c_srv = Arc::clone(&stop_c);
+    let srv_c = thread::spawn(move || {
+        while !stop_c_srv.load(Ordering::Relaxed) {
+            match listener_c.accept() {
+                Ok((mut stream, _)) => {
+                    hits_c_srv.fetch_add(1, Ordering::SeqCst);
+                    handle_http_conn(&mut stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut policy = base_policy()
+        .net_allow_bind("*")
+        .net_allow(format!("127.0.0.1:{port_a}"))
+        .http_allow("GET 127.0.0.1/api/*")
+        .http_port(port_a)
+        .credential("api", &format!("file:{}", secret_file.display()))
+        .fs_deny(&secret_file)
+        .http_auth("GET 127.0.0.1/api/* bearer api")
+        .build()
+        .unwrap();
+
+    let script = format!(
+        concat!(
+            "import socket\n",
+            "def send(host_hdr):\n",
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "    s.bind(('127.0.0.1', 0))\n",
+            "    s.connect(('127.0.0.1', {port_a}))\n",
+            "    s.sendall(f'GET /api/check HTTP/1.1\\r\\nHost: {{host_hdr}}\\r\\nConnection: close\\r\\n\\r\\n'.encode())\n",
+            "    data = b''\n",
+            "    while True:\n",
+            "        chunk = s.recv(4096)\n",
+            "        if not chunk:\n",
+            "            break\n",
+            "        data += chunk\n",
+            "    s.close()\n",
+            "    return data.decode(errors='replace').splitlines()[0]\n",
+            "r_ok = send('127.0.0.1:{port_a}')\n",
+            "r_off = send('127.0.0.1:{port_c}')\n",
+            "open('{out}', 'w').write(r_ok + '||' + r_off)\n",
+        ),
+        port_a = port_a,
+        port_c = port_c,
+        out = out.display(),
+    );
+
+    let result = policy
+        .run_interactive(&["python3", "-c", &script])
+        .await
+        .unwrap();
+    assert!(result.success(), "exit={:?}", result.code());
+
+    let content = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = srv_a.join();
+    stop_c.store(true, Ordering::Relaxed);
+    let _ = srv_c.join();
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&secret_file);
+
+    let mut parts = content.split("||");
+    let r_ok = parts.next().unwrap_or_default();
+    let r_off = parts.next().unwrap_or_default();
+    assert!(
+        r_ok.starts_with("HTTP/1.1 200"),
+        "matching port failed: {r_ok}"
+    );
+    assert!(
+        r_off.starts_with("HTTP/1.1 403"),
+        "off-port must return 403: {r_off}"
+    );
+    assert_eq!(
+        hits_c.load(Ordering::SeqCst),
+        0,
+        "off-port listener must not be contacted"
+    );
+    assert_eq!(
+        captured_a.lock().unwrap().as_deref(),
+        Some("Bearer sk-offport-secret")
+    );
+}

@@ -14,7 +14,7 @@ use crate::http::HttpRule;
 /// the `http` feature.
 pub(crate) type ProxyObserver = ();
 
-pub(crate) type OrigDestMap = Arc<std::sync::RwLock<HashMap<SocketAddr, IpAddr>>>;
+pub(crate) type OrigDestMap = Arc<std::sync::RwLock<HashMap<SocketAddr, (IpAddr, u16)>>>;
 
 pub(crate) struct CaMaterial {
     pub(crate) cert_pem: String,
