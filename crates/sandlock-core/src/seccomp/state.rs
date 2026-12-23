@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -711,10 +712,11 @@ pub(crate) struct FileId {
 /// `(handle_type, handle)` FID comes from [`crate::sys::fs::file_handle`]; it is
 /// keyed by the superblock `dev` so handles from different filesystems cannot
 /// collide.
-pub(crate) fn file_id_of_path(path: &str) -> Option<FileId> {
+pub(crate) fn file_id_of_path(path: impl AsRef<Path>) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
+    let path = path.as_ref();
     let dev = std::fs::metadata(path).ok()?.dev();
-    let c = std::ffi::CString::new(path).ok()?;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let (handle_type, handle) =
         crate::sys::fs::file_handle(libc::AT_FDCWD, &c, libc::AT_SYMLINK_FOLLOW)?;
     Some(FileId {
@@ -770,8 +772,12 @@ impl DeniedSet {
 
     /// True if `path` is at or beneath a denied path (lexical prefix).
     pub fn is_path_denied(&self, path: &str) -> bool {
+        self.is_path_denied_os(Path::new(path))
+    }
+
+    /// Like [`Self::is_path_denied`], including names that are not UTF-8.
+    pub(crate) fn is_path_denied_os(&self, path: &Path) -> bool {
         self.paths.read().map_or(false, |denied| {
-            let path = std::path::Path::new(path);
             denied
                 .iter()
                 .any(|d| path.starts_with(std::path::Path::new(d)))
@@ -835,6 +841,11 @@ impl PolicyFnState {
     /// Check if a path is at or beneath a denied path.
     pub fn is_path_denied(&self, path: &str) -> bool {
         self.denied.is_path_denied(path)
+    }
+
+    /// Check if a path is at or beneath a denied path, including non-UTF-8 names.
+    pub(crate) fn is_path_denied_os(&self, path: &Path) -> bool {
+        self.denied.is_path_denied_os(path)
     }
 
     /// Check if an opened file's handle identity is denied.
