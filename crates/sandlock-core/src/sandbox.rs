@@ -473,6 +473,9 @@ impl TryFrom<&Sandbox> for Confinement {
         if sandbox.policy_fn.is_some() {
             unsupported.push("policy_fn");
         }
+        if !sandbox.vfs_mounts.is_empty() {
+            unsupported.push("vfs_mounts");
+        }
         let paths = |grants: &[Grant]| -> Option<Vec<PathBuf>> {
             grants
                 .iter()
@@ -889,6 +892,11 @@ pub struct Sandbox {
     #[serde(skip)]
     pub policy_fn: Option<crate::policy_fn::PolicyFn>,
 
+    /// Read-only virtual filesystems, each answering for every path under its
+    /// mount point. Not serialized: a mount is a trait object.
+    #[serde(skip)]
+    pub vfs_mounts: Vec<crate::vfs::VfsMount>,
+
     // Sandbox instance name (exposed as virtual hostname; auto-generated if None).
     // Not serialized — instance names are set at runtime, not in the policy file.
     #[serde(skip)]
@@ -1009,6 +1017,7 @@ impl Clone for Sandbox {
             no_supervisor: self.no_supervisor,
             user: self.user,
             policy_fn: self.policy_fn.clone(),
+            vfs_mounts: self.vfs_mounts.clone(),
             name: self.name.clone(),
             registration: self.registration,
             mode: self.mode.clone(),
@@ -2970,6 +2979,8 @@ impl Sandbox {
 
             let mem_gate = crate::seccomp::gate::MemGate::default();
             self.rt_mut().supervisor_mem_gate = Some(mem_gate.clone());
+            let vfs = (!self.vfs_mounts.is_empty())
+                .then(|| Arc::new(crate::vfs::VfsState::new(&self.vfs_mounts)));
             let ctx = Arc::new(SupervisorCtx {
                 resource: Arc::clone(&res_state),
                 cow: Arc::clone(&cow_state),
@@ -2985,6 +2996,7 @@ impl Sandbox {
                 child_pidfd: child_pidfd_raw,
                 notif_fd: notif_raw_fd,
                 mem_gate,
+                vfs,
             });
 
             // Snapshot the sandbox config for the control-socket `config`

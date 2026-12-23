@@ -19,6 +19,7 @@ from .sandbox import (
     Image, ImageConfig,
 )
 from ._profile import load_profile, list_profiles
+from .vfs import Vfs, VfsNode, VfsAttr, VfsEntry, VfsKind, MemVfs
 from .exceptions import (
     SandlockError,
     PolicyError,
@@ -69,6 +70,13 @@ __all__ = [
     "StdioMode",
     "Process",
     "Protection",
+    # Virtual filesystems
+    "Vfs",
+    "VfsNode",
+    "VfsAttr",
+    "VfsEntry",
+    "VfsKind",
+    "MemVfs",
     # Handler ABI
     "Handler",
     "NotifAction",

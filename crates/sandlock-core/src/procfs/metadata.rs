@@ -11,25 +11,25 @@ use crate::seccomp::notif::{read_child_cstr, write_child_mem, NotifAction};
 use crate::sys::structs::SeccompNotif;
 
 #[derive(Clone, Copy)]
-pub(super) enum Operation {
+pub(crate) enum Operation {
     Stat,
     Statx,
     Access,
     Readlink,
 }
 
-pub(super) struct Request {
-    pub(super) operation: Operation,
-    pub(super) dirfd: i64,
-    pub(super) path: u64,
-    pub(super) output: u64,
-    pub(super) flags: u32,
-    pub(super) mode: u32,
-    pub(super) size: u64,
+pub(crate) struct Request {
+    pub(crate) operation: Operation,
+    pub(crate) dirfd: i64,
+    pub(crate) path: u64,
+    pub(crate) output: u64,
+    pub(crate) flags: u32,
+    pub(crate) mode: u32,
+    pub(crate) size: u64,
 }
 
 impl Request {
-    pub(super) fn decode(notif: &SeccompNotif) -> Option<Self> {
+    pub(crate) fn decode(notif: &SeccompNotif) -> Option<Self> {
         let nr = notif.data.nr as i64;
         let a = notif.data.args;
         let mut request = Self {
@@ -402,7 +402,9 @@ pub(crate) async fn handle_pinned_metadata(
             if !path.is_empty() && st.st_mode & libc::S_IFMT != libc::S_IFLNK {
                 return NotifAction::Errno(libc::EINVAL);
             }
-            let mut target = vec![0u8; (request.size as usize).min(4096)];
+            // Read the whole link even into a short buffer, so a translated
+            // target is never a truncated host path.
+            let mut target = vec![0u8; 4096];
             let count = unsafe {
                 libc::readlinkat(
                     fd.as_raw_fd(),
@@ -414,7 +416,13 @@ pub(crate) async fn handle_pinned_metadata(
             if count < 0 {
                 return errno_action();
             }
-            if resolved == "/proc/self" {
+            target.truncate(count as usize);
+            if let Some(guest) = {
+                use std::os::unix::ffi::OsStrExt;
+                crate::vfs::host_to_guest(Path::new(std::ffi::OsStr::from_bytes(&target)))
+            } {
+                target = guest.into_os_string().into_encoded_bytes();
+            } else if resolved == "/proc/self" {
                 target = tgid.to_string().into_bytes();
             } else if resolved == "/proc/thread-self" {
                 target = format!("{tgid}/task/{}", notif.pid).into_bytes();
