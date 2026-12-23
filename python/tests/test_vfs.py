@@ -7,7 +7,9 @@ import errno
 import gc
 import os
 import runpy
+import subprocess
 import sys
+import textwrap
 import threading
 from pathlib import Path
 
@@ -160,3 +162,29 @@ def test_s3_example_lists_and_reads(monkeypatch, capfd):
             runpy.run_path(str(EXAMPLES / "s3_handlers.py"), run_name="__main__")
         assert exit_.value.code == 0
         assert capfd.readouterr().out == expected
+
+
+def test_sandbox_freed_after_module_teardown_does_not_crash():
+    # At interpreter exit the final garbage collection can free a sandbox
+    # after the bridge module's globals are cleared. Dropping its mount
+    # then calls back into Python and must not touch freed callbacks.
+    script = textwrap.dedent("""
+        import gc
+        from sandlock import Sandbox, Vfs, _vfs_ffi
+
+        class Empty(Vfs):
+            def lookup(self, path):
+                return None
+
+        sb = Sandbox(fs_readable=["/usr"]).vfs_mount("/v", Empty())
+        sb._ensure_native()
+        for name in [n for n in vars(_vfs_ffi) if not n.startswith("__")]:
+            setattr(_vfs_ffi, name, None)
+        gc.collect()
+        del sb
+        gc.collect()
+        print("ok")
+    """)
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "ok\n"

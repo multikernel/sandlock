@@ -145,27 +145,35 @@ def _call_impl(ud, op, path, token, reply) -> int:
         return errno.EIO
 
 
-def _node_drop_impl(ud, token) -> None:
-    if not ctypes.pythonapi.Py_IsInitialized() or ud is None:
+# The drop callbacks can run while the interpreter shuts down: a sandbox
+# freed by the final garbage collection drops its mounts after this
+# module's globals are gone. They therefore take what they use as default
+# arguments rather than reading module globals.
+def _node_drop_impl(ud, token, _bridges=_bridges, _lock=_bridges_lock) -> None:
+    if ud is None:
         return
-    with _bridges_lock:
+    with _lock:
         bridge = _bridges.get(int(ud))
     if bridge is not None:
         bridge.release(int(token))
 
 
-def _ud_drop_impl(ud) -> None:
-    if not ctypes.pythonapi.Py_IsInitialized() or ud is None:
+def _ud_drop_impl(ud, _bridges=_bridges, _lock=_bridges_lock) -> None:
+    if ud is None:
         return
-    with _bridges_lock:
+    with _lock:
         _bridges.pop(int(ud), None)
 
 
-# Shared by every VFS and bound at module scope: the native side may call
-# them for as long as any sandbox holds a mount.
+# Shared by every VFS. The native side may call them for as long as any
+# sandbox holds a mount, which can be after this module is torn down, so
+# each one is given a reference that is never released.
 _CALL = _VFS_FN_TYPE(_call_impl)
 _NODE_DROP = _VFS_NODE_DROP_TYPE(_node_drop_impl)
 _UD_DROP = _VFS_UD_DROP_TYPE(_ud_drop_impl)
+for _fn in (_CALL, _NODE_DROP, _UD_DROP):
+    ctypes.pythonapi.Py_IncRef(ctypes.py_object(_fn))
+del _fn
 
 
 def _native_mem(vfs: MemVfs):
