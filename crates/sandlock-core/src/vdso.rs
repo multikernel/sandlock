@@ -183,6 +183,35 @@ fn simple_stub(syscall_nr: u32) -> Vec<u8> {
     stub
 }
 
+/// Generate a stub that sends vDSO getrandom calls to the real syscall. libc
+/// passes an `opaque_len` of -1 to ask for the layout of the vDSO's state; the
+/// syscall would report success without filling it in, so that call gets ENOSYS
+/// and libc uses the syscall from then on.
+///
+/// Layout: cmp r8, -1 / je +8 / mov eax, imm32 / syscall / ret
+///         / mov rax, -ENOSYS / ret
+#[cfg(target_arch = "x86_64")]
+fn getrandom_stub() -> Vec<u8> {
+    let mut stub = vec![0x49, 0x83, 0xF8, 0xFF, 0x74, 0x08];
+    stub.extend_from_slice(&simple_stub(libc::SYS_getrandom as u32));
+    stub.extend_from_slice(&[0x48, 0xC7, 0xC0]);
+    stub.extend_from_slice(&(-libc::ENOSYS).to_le_bytes());
+    stub.push(0xC3);
+    stub
+}
+
+/// See the x86_64 version for why the layout query gets ENOSYS.
+#[cfg(target_arch = "aarch64")]
+fn getrandom_stub() -> Vec<u8> {
+    let mut stub = Vec::new();
+    push_insn(&mut stub, 0xB100_049F); // cmn x4, #1
+    push_insn(&mut stub, 0x5400_0080); // b.eq +16
+    stub.extend_from_slice(&simple_stub(libc::SYS_getrandom as u32));
+    push_insn(&mut stub, 0x9280_0000 | ((libc::ENOSYS as u32 - 1) << 5)); // mov x0, #-ENOSYS
+    push_insn(&mut stub, 0xD65F_03C0); // ret
+    stub
+}
+
 /// Generate an offset stub for clock_gettime that forces a real syscall,
 /// then adds a time offset to the result for CLOCK_REALTIME and CLOCK_REALTIME_COARSE.
 ///
@@ -318,6 +347,7 @@ fn vdso_targets() -> Vec<(&'static str, &'static str, u32)> {
             libc::SYS_gettimeofday as u32,
         ),
         ("time", "__vdso_time", libc::SYS_time as u32),
+        ("getrandom", "__vdso_getrandom", libc::SYS_getrandom as u32),
     ]
 }
 
@@ -333,6 +363,11 @@ fn vdso_targets() -> Vec<(&'static str, &'static str, u32)> {
             "gettimeofday",
             "__kernel_gettimeofday",
             libc::SYS_gettimeofday as u32,
+        ),
+        (
+            "getrandom",
+            "__kernel_getrandom",
+            libc::SYS_getrandom as u32,
         ),
     ]
 }
@@ -409,6 +444,7 @@ mod rv {
     pub const T2: u32 = 7;
     pub const A0: u32 = 10;
     pub const A1: u32 = 11;
+    pub const A4: u32 = 14;
     pub const A7: u32 = 17;
     pub const T3: u32 = 28;
     pub const T4: u32 = 29;
@@ -474,6 +510,19 @@ fn simple_stub(syscall_nr: u32) -> Vec<u8> {
     riscv_li_a7(&mut stub, syscall_nr);
     push_insn(&mut stub, 0x0000_0073); // ecall
     push_insn(&mut stub, 0x0000_8067); // ret (jalr x0, 0(ra))
+    stub
+}
+
+/// See the x86_64 version for why the layout query gets ENOSYS.
+#[cfg(target_arch = "riscv64")]
+fn getrandom_stub() -> Vec<u8> {
+    use rv::*;
+    let mut stub = Vec::new();
+    push_insn(&mut stub, addi(T0, A4, 1));
+    push_insn(&mut stub, beq(T0, X0, 16));
+    stub.extend_from_slice(&simple_stub(libc::SYS_getrandom as u32));
+    push_insn(&mut stub, addi(A0, X0, -libc::ENOSYS));
+    push_insn(&mut stub, RET);
     stub
 }
 
@@ -553,16 +602,21 @@ fn vdso_targets() -> Vec<(&'static str, &'static str, u32)> {
             "__vdso_gettimeofday",
             libc::SYS_gettimeofday as u32,
         ),
+        ("getrandom", "__vdso_getrandom", libc::SYS_getrandom as u32),
     ]
 }
 
 /// Patch the vDSO of a target process to force real syscalls (interceptable by seccomp).
 /// If `time_offset_secs` is provided, the clock_gettime, gettimeofday and (on
 /// x86_64) time stubs will add the offset to the returned time.
+///
+/// With `patch_random`, getrandom is patched too: it expands a key it fetched
+/// once and fetches another whenever the kernel reseeds, so its output would
+/// depend on when it runs even with a seeded syscall behind it.
 pub(crate) fn patch(
     pid: i32,
     time_offset_secs: Option<i64>,
-    _patch_for_random: bool,
+    patch_random: bool,
 ) -> Result<Option<PatchMark>, SandlockError> {
     let (base, mapping_size) = find_vdso_range(pid)
         .map_err(|e| SandlockError::MemoryProtect(format!("failed to find vDSO range: {}", e)))?;
@@ -595,6 +649,9 @@ pub(crate) fn patch(
 
     let mut mark = None;
     for (name, alt_name, syscall_nr) in vdso_targets() {
+        if name == "getrandom" && !patch_random {
+            continue;
+        }
         if let Some(&(offset, _size)) = symbols.get(name).or_else(|| symbols.get(alt_name)) {
             let entry_addr = base + offset;
             let stub = match (time_offset_secs, name) {
@@ -602,6 +659,7 @@ pub(crate) fn patch(
                 (Some(off), "gettimeofday") => offset_stub_gettimeofday(off),
                 #[cfg(target_arch = "x86_64")]
                 (Some(off), "time") => offset_stub_time(off),
+                (_, "getrandom") => getrandom_stub(),
                 _ => simple_stub(syscall_nr),
             };
 
@@ -786,15 +844,13 @@ mod tests {
         assert_eq!(&gtod[48..52], &0x0000_8067u32.to_le_bytes(), "ret");
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     const EXEC_PAGE: usize = 4096;
 
     /// Map `code` into a fresh page, written then flipped to `PROT_READ|PROT_EXEC`
-    /// (W^X-friendly), and return the page pointer. On riscv64 a `fence.i` is issued
-    /// so the just-written instructions are fetchable on this hart (x86_64 caches
+    /// (W^X-friendly), and return the page pointer. On riscv64 and aarch64 the
+    /// instruction cache is synchronized with the just-written code (x86_64 caches
     /// are coherent). Caller transmutes the pointer to the right fn type and frees
     /// it with `libc::munmap(page, EXEC_PAGE)`.
-    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     fn map_executable(code: &[u8]) -> *mut libc::c_void {
         use std::ptr;
         assert!(code.len() <= EXEC_PAGE);
@@ -822,6 +878,14 @@ mod tests {
         #[cfg(target_arch = "riscv64")]
         unsafe {
             std::arch::asm!("fence.i");
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            // 16 bytes is the smallest cache line the architecture allows.
+            for line in (page as usize..page as usize + code.len()).step_by(16) {
+                std::arch::asm!("dc cvau, {0}", "dsb ish", "ic ivau, {0}", in(reg) line);
+            }
+            std::arch::asm!("dsb ish", "isb");
         }
         page
     }
@@ -933,6 +997,41 @@ mod tests {
             0,
             "NULL timeval handled without fault"
         );
+
+        unsafe {
+            libc::munmap(page, EXEC_PAGE);
+        }
+    }
+
+    /// Without a seeded handler behind it the syscall gives real entropy, so all
+    /// there is to check is that the buffer is filled and the layout query fails.
+    #[test]
+    fn getrandom_stub_fills_the_buffer_and_refuses_the_layout_query() {
+        let page = map_executable(&getrandom_stub());
+        let stub_fn: extern "C" fn(
+            *mut u8,
+            usize,
+            libc::c_uint,
+            *mut libc::c_void,
+            usize,
+        ) -> isize = unsafe { std::mem::transmute(page) };
+
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            stub_fn(buf.as_mut_ptr(), buf.len(), 0, std::ptr::null_mut(), 0),
+            32
+        );
+        assert_ne!(buf, [0u8; 32]);
+
+        let mut layout = [0u8; 64];
+        let query = stub_fn(
+            std::ptr::null_mut(),
+            0,
+            0,
+            layout.as_mut_ptr().cast(),
+            usize::MAX,
+        );
+        assert_eq!(query, -(libc::ENOSYS as isize));
 
         unsafe {
             libc::munmap(page, EXEC_PAGE);
