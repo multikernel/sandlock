@@ -155,10 +155,7 @@ impl Reference {
 
     // Docker also talks plain HTTP to loopback registries by default.
     fn scheme(&self) -> &str {
-        let host = self
-            .registry
-            .rsplit_once(':')
-            .map_or(self.registry.as_str(), |(h, _)| h);
+        let host = registry_host(&self.registry);
         if host == "localhost" || host == "127.0.0.1" || host == "[::1]" {
             "http"
         } else {
@@ -584,6 +581,24 @@ fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
+/// Host part of a registry, without a trailing `:port`.
+///
+/// An IPv6 literal is written in brackets, so the colons inside `[::1]`
+/// are part of the host. Splitting on the last colon would turn a bare
+/// `[::1]` into `[::` and miss the loopback check.
+fn registry_host(registry: &str) -> &str {
+    if registry.starts_with('[') {
+        if let Some(end) = registry.find(']') {
+            return &registry[..=end];
+        }
+        return registry;
+    }
+    match registry.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => registry,
+    }
+}
+
 fn registry_error(msg: String) -> SandlockError {
     SandboxRuntimeError::Child(format!("registry: {msg}")).into()
 }
@@ -647,7 +662,16 @@ mod tests {
             Reference::parse("127.0.0.1:5000/a").unwrap().scheme(),
             "http"
         );
+        // An IPv6 literal keeps its brackets. Splitting on the last colon
+        // turns `[::1]` into `[::`, so a loopback registry written without
+        // a port was contacted over HTTPS.
+        assert_eq!(Reference::parse("[::1]/a").unwrap().scheme(), "http");
+        assert_eq!(Reference::parse("[::1]:5000/a").unwrap().scheme(), "http");
         assert_eq!(Reference::parse("ghcr.io/a").unwrap().scheme(), "https");
+        assert_eq!(
+            Reference::parse("[2001:db8::1]:5000/a").unwrap().scheme(),
+            "https"
+        );
         assert_eq!(
             Reference::parse("a").unwrap().host(),
             "registry-1.docker.io"
