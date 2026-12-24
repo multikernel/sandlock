@@ -4049,7 +4049,7 @@ mod tests {
     fn test_time_random_state_new() {
         let tr = super::super::state::TimeRandomState::new(None, None);
         assert!(tr.time_offset.is_none());
-        assert!(tr.random_state.is_none());
+        assert!(tr.random_streams.is_none());
     }
 
     #[test]

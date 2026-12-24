@@ -1,4 +1,4 @@
-use sandlock_core::Sandbox;
+use sandlock_core::{Sandbox, SandboxBuilder};
 use std::time::{Duration, SystemTime};
 
 /// Test that random_seed produces deterministic output from /dev/urandom.
@@ -648,4 +648,100 @@ async fn test_time_start_without_aslr_reaches_every_exec() {
         .split_whitespace()
         .collect();
     assert_eq!(years, ["2000", "2000", "2000"]);
+}
+
+/// A parallel build starts its jobs in whatever order the last ones finish,
+/// so a job's random bytes must not depend on when it ran.
+#[tokio::test]
+async fn test_random_seed_ignores_job_order() {
+    let probes = [
+        "sh -c \"echo $i \\$(od -A n -N 8 -t x1 /dev/urandom)\"",
+        "python3 -c \"import os; print($i, os.urandom(8).hex())\"",
+    ];
+    for probe in probes {
+        let script = format!("for i in $ORDER; do {probe}; done");
+        let forward = seeded_jobs(&script, "1 2 3").await;
+        let backward = seeded_jobs(&script, "3 2 1").await;
+        assert_eq!(forward.len(), 3, "{forward:?}");
+        assert_eq!(forward, backward);
+    }
+}
+
+/// A script that runs one command twice expects two answers.
+#[tokio::test]
+async fn test_random_seed_repeated_command_differs() {
+    let probe = "od -A n -N 8 -t x1 /dev/urandom";
+    let out = seeded_jobs(&format!("{probe}; {probe}"), "").await;
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_ne!(out[0], out[1]);
+}
+
+/// Jobs that differ only in their directory, as in a recursive make, must not
+/// swap bytes either, nor may the parents they run under.
+#[tokio::test]
+async fn test_random_seed_tells_directories_apart() {
+    let probe = "python3 -c \"import os; print(os.getcwd(), os.urandom(8).hex())\"";
+    for job in [probe.to_string(), format!("sh -c '{probe}; :'")] {
+        let script = format!("for d in $ORDER; do (cd $d; {job}); done");
+        let forward = seeded_jobs(&script, "/etc /usr").await;
+        let backward = seeded_jobs(&script, "/usr /etc").await;
+        assert_eq!(forward.len(), 2, "{forward:?}");
+        assert_eq!(forward, backward);
+    }
+}
+
+/// The kernel sees a directory made under COW at a path that is new on every
+/// run, which must not reach the seed.
+#[cfg(feature = "cow")]
+#[tokio::test]
+async fn test_random_seed_in_cow_created_directory() {
+    let workdir = tempfile::tempdir().unwrap();
+    let build = workdir.path().join("build");
+    let script = format!(
+        "mkdir {0} && cd {0} && od -A n -N 8 -t x1 /dev/urandom; :",
+        build.display()
+    );
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let builder = seeded_builder()
+            .fs_write(workdir.path())
+            .workdir(workdir.path())
+            .on_exit(sandlock_core::sandbox::BranchAction::Abort);
+        runs.push(sorted_output(builder, &script).await);
+        assert!(!build.exists());
+    }
+    assert_eq!(runs[0].len(), 1, "{runs:?}");
+    assert_eq!(runs[0], runs[1]);
+}
+
+/// `order` goes through the environment because argv is part of what picks a
+/// random stream.
+async fn seeded_jobs(script: &str, order: &str) -> Vec<String> {
+    sorted_output(seeded_builder().env_var("ORDER", order), script).await
+}
+
+fn seeded_builder() -> SandboxBuilder {
+    Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read("/dev")
+        .random_seed(42)
+}
+
+async fn sorted_output(builder: SandboxBuilder, script: &str) -> Vec<String> {
+    let mut policy = builder.build().unwrap();
+    let result = policy.run(&["sh", "-c", script]).await.unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+    let mut lines: Vec<String> = result
+        .stdout_str()
+        .unwrap_or("")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
 }
