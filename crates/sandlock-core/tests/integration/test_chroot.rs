@@ -1,7 +1,9 @@
 use sandlock_core::sandbox::BranchAction;
 #[allow(unused_imports)]
 use sandlock_core::Sandbox;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -2932,6 +2934,62 @@ async fn test_chroot_sys_mount_shows_the_view() {
         }
         Err(e) => eprintln!("Chroot test skipped: {}", e),
     }
+
+    cleanup_rootfs(&rootfs);
+}
+
+/// A chroot path is bytes. `read_path` used to require UTF-8, and a name it
+/// could not decode made the handler `Continue`. The kernel then opened the
+/// path against the host root, so a file under the jail was reachable by its
+/// host path when the last component was not UTF-8. The same name inside the
+/// chroot view could not be opened at all.
+#[tokio::test]
+async fn test_chroot_non_utf8_path_stays_in_the_jail() {
+    let rootfs = build_test_rootfs("non-utf8-path");
+    fs::write(rootfs.join("tmp/plain"), "JAIL-PLAIN").unwrap();
+    let hidden = rootfs.join("tmp").join(OsStr::from_bytes(b"\xff"));
+    fs::write(&hidden, "JAIL-HIDDEN").unwrap();
+
+    let mut policy = minimal_exec_policy(&rootfs)
+        .fs_read("/tmp")
+        .build()
+        .unwrap();
+
+    let host_root = rootfs.to_str().expect("test rootfs path is UTF-8");
+    let result = policy
+        .run(&["rootfs-helper", "probe-bytes", "/tmp", host_root])
+        .await
+        .unwrap();
+    let stdout = result.stdout_str().unwrap_or("").to_string();
+    assert!(
+        result.success(),
+        "probe-bytes failed: exit={:?} stderr={} stdout={}",
+        result.code(),
+        result.stderr_str().unwrap_or(""),
+        stdout
+    );
+
+    let line = |prefix: &str| {
+        stdout
+            .lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or("")
+            .to_string()
+    };
+    assert_eq!(line("virtual-plain"), "virtual-plain OPEN:JAIL-PLAIN");
+    assert_eq!(
+        line("virtual-hidden"),
+        "virtual-hidden OPEN:JAIL-HIDDEN",
+        "a non-UTF-8 name inside the chroot must open, got:\n{stdout}"
+    );
+    assert!(
+        line("host-plain").starts_with("host-plain FAIL:"),
+        "the UTF-8 host path of a jail file must stay hidden, got:\n{stdout}"
+    );
+    assert!(
+        line("host-hidden").starts_with("host-hidden FAIL:"),
+        "a non-UTF-8 host path must not escape the chroot, got:\n{stdout}"
+    );
 
     cleanup_rootfs(&rootfs);
 }

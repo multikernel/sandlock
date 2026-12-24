@@ -209,7 +209,7 @@ pub(crate) async fn handle_net_open(
         if let Some(action) = crate::chroot::dispatch::enforce_resolve_flags(
             notif,
             open.args.dirfd,
-            &open.path,
+            Path::new(&open.path),
             &chroot,
             crate::chroot::dispatch::honorable_resolve_flags(open.args.resolve),
         ) {

@@ -107,6 +107,55 @@ static int cmd_stat(int argc, char **argv) {
     return 0;
 }
 
+/* Open path and print OPEN:<bytes> or FAIL:<errno>. */
+static void probe_open(const char *label, const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf("%s FAIL:%d\n", label, errno);
+        return;
+    }
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    printf("%s OPEN:", label);
+    if (n > 0)
+        fwrite(buf, 1, (size_t)n, stdout);
+    printf("\n");
+    close(fd);
+}
+
+/* probe-bytes VIRTUAL HOSTROOT
+ * VIRTUAL is a directory in the chroot view. HOSTROOT is the host path of
+ * the chroot root. Opens the UTF-8 and 0xff names under VIRTUAL, then the
+ * same files by their host paths under HOSTROOT. The 0xff name cannot be
+ * passed on argv, so the helper builds it. */
+static int cmd_probe_bytes(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "probe-bytes: need virtual dir and host root\n");
+        return 1;
+    }
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/plain", argv[0]);
+    probe_open("virtual-plain", path);
+    snprintf(path, sizeof(path), "%s/", argv[0]);
+    size_t n = strlen(path);
+    if (n + 2 >= sizeof(path))
+        return 1;
+    path[n] = (char)0xff;
+    path[n + 1] = '\0';
+    probe_open("virtual-hidden", path);
+
+    snprintf(path, sizeof(path), "%s%s/plain", argv[1], argv[0]);
+    probe_open("host-plain", path);
+    snprintf(path, sizeof(path), "%s%s/", argv[1], argv[0]);
+    n = strlen(path);
+    if (n + 2 >= sizeof(path))
+        return 1;
+    path[n] = (char)0xff;
+    path[n + 1] = '\0';
+    probe_open("host-hidden", path);
+    return 0;
+}
+
 /* ── fstat-fd: open a file, then fstat the fd (AT_EMPTY_PATH) ── */
 static int cmd_fstat_fd(int argc, char **argv) {
     if (argc < 1) { fprintf(stderr, "fstat-fd: missing operand\n"); return 1; }
@@ -1013,6 +1062,7 @@ static int dispatch(const char *cmd, int argc, char **argv) {
     if (strcmp(cmd, "setxattr-tail") == 0)  return cmd_setxattr_tail(argc, argv);
     if (strcmp(cmd, "listxattr") == 0)      return cmd_listxattr(argc, argv);
     if (strcmp(cmd, "fstat-fd") == 0)      return cmd_fstat_fd(argc, argv);
+    if (strcmp(cmd, "probe-bytes") == 0)    return cmd_probe_bytes(argc, argv);
     if (strcmp(cmd, "spawn-loop") == 0)     return cmd_spawn_loop(argc, argv);
     if (strcmp(cmd, "clock-loop") == 0)     return cmd_clock_loop(argc, argv);
     if (strcmp(cmd, "fexecve") == 0)        return cmd_fexecve(argc, argv);
