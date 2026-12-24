@@ -52,8 +52,12 @@ pub(crate) async fn handle_recv(
     ctx: &Arc<SupervisorCtx>,
     notif_fd: RawFd,
 ) -> NotifAction {
-    if !ctx.network.lock().await.port_map.has_remaps(Protocol::Udp) {
-        return NotifAction::Continue;
+    {
+        let mut network = ctx.network.lock().await;
+        network.port_map.drop_closed_sockets();
+        if !network.port_map.has_remaps(Protocol::Udp) {
+            return NotifAction::Continue;
+        }
     }
     let (target, flags) = match decode(notif, notif_fd) {
         // The error queue never waits and holds no datagram of a peer.
@@ -76,7 +80,9 @@ pub(crate) async fn handle_recv(
         // and SO_RCVTIMEO, so a receive that has to wait keeps the real port.
         Err(libc::EAGAIN) if wants_blocking(socket.as_raw_fd(), flags) => NotifAction::Continue,
         Ok(mut datagram) => {
-            virtualize_source(&mut datagram.name, &*ctx.network.lock().await);
+            let mut network = ctx.network.lock().await;
+            network.port_map.drop_closed_sockets();
+            virtualize_source(&mut datagram.name, &network);
             match write_back(&datagram, &target, notif, notif_fd) {
                 Ok(()) => NotifAction::ReturnValue(datagram.ret as i64),
                 Err(errno) => NotifAction::Errno(errno),
