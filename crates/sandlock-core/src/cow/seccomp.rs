@@ -171,6 +171,8 @@ pub enum CopyUp {
     Entry(String),
     /// A directory with everything below it in the lower.
     Tree(String),
+    /// Two copy-up requirements combined (e.g., `RENAME_EXCHANGE`).
+    Pair(Box<CopyUp>, Box<CopyUp>),
 }
 
 /// Plan returned by `prepare_open` — describes what I/O to do after releasing the lock.
@@ -1816,6 +1818,121 @@ impl SeccompCowBranch {
         }
     }
 
+    /// Copy-up needed for a rename with flags. `RENAME_EXCHANGE` must stage
+    /// both entries into the upper layer before swapping them.
+    pub fn rename_copy_up_flags(
+        &self,
+        old_rel: String,
+        new_rel: Option<String>,
+        flags: libc::c_uint,
+    ) -> CopyUp {
+        let old_need = self.rename_copy_up(old_rel);
+        if flags & crate::sys::fs::RENAME_EXCHANGE != 0 {
+            if let Some(nr) = new_rel {
+                let new_need = self.rename_copy_up(nr);
+                return match (&old_need, &new_need) {
+                    (CopyUp::Nothing, _) => new_need,
+                    (_, CopyUp::Nothing) => old_need,
+                    _ => CopyUp::Pair(Box::new(old_need), Box::new(new_need)),
+                };
+            }
+        }
+        old_need
+    }
+
+    pub fn collect_copy_up_rels(workdir: &Path, need: CopyUp) -> Result<Vec<String>, i32> {
+        let mut out = Vec::new();
+        let mut stack = vec![need];
+        while let Some(item) = stack.pop() {
+            match item {
+                CopyUp::Nothing => {}
+                CopyUp::Entry(rel) => out.push(rel),
+                CopyUp::Tree(root) => {
+                    out.extend(Self::lower_tree(workdir, &root)?);
+                }
+                CopyUp::Pair(a, b) => {
+                    stack.push(*b);
+                    stack.push(*a);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Look up the entry kind at `rel` without following a trailing symlink:
+    /// returns `Ok(Some((mode_fmt, from_upper)))`, `Ok(None)` if absent or
+    /// whiteouted, or `Err(errno)`.
+    pub(crate) fn lookup_entry(&self, rel: &str) -> Result<Option<(libc::mode_t, bool)>, i32> {
+        if rel.is_empty() {
+            return Ok(Some((libc::S_IFDIR, self.upper_has(""))));
+        }
+        match crate::sys::fs::statat_in_root(&self.upper, rel, false) {
+            Ok(st) => return Ok(Some((st.st_mode & libc::S_IFMT, true))),
+            Err(libc::ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+        if self.deleted.covers(rel) {
+            return Ok(None);
+        }
+        match crate::sys::fs::statat_in_root(&self.workdir, rel, false) {
+            Ok(st) => Ok(Some((st.st_mode & libc::S_IFMT, false))),
+            Err(libc::ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read a symlink target from either upper or lower layer confined within
+    /// the layer root.
+    pub(crate) fn readlink_merged(&self, rel: &str, from_upper: bool) -> Result<Vec<u8>, i32> {
+        let root = if from_upper {
+            &self.upper
+        } else {
+            &self.workdir
+        };
+        crate::sys::fs::readlink_in_root(root, rel)
+    }
+
+    /// Return the `FileId` of `rel` without following a trailing symlink in the
+    /// merged view. Returns `None` if absent or file handles are unsupported.
+    pub(crate) fn entry_file_id_nofollow(
+        &self,
+        rel: &str,
+    ) -> Option<crate::seccomp::state::FileId> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+        if rel.is_empty() {
+            return None;
+        }
+        let layer_root = if self.upper_has(rel) {
+            &self.upper
+        } else if self.deleted.covers(rel) {
+            return None;
+        } else {
+            &self.workdir
+        };
+        let p = Path::new(rel);
+        let leaf = p.file_name()?;
+        let parent_rel = p.parent().and_then(|par| par.to_str()).unwrap_or("");
+        let parent_arg = if parent_rel.is_empty() {
+            "."
+        } else {
+            parent_rel
+        };
+        let parent_fd = crate::sys::fs::openat2_in_root(
+            layer_root,
+            parent_arg,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .ok()?;
+        let parent_owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(parent_fd) };
+        let c_leaf = std::ffi::CString::new(leaf.as_bytes()).ok()?;
+        crate::seccomp::state::file_id_at_nofollow(
+            std::os::unix::io::AsRawFd::as_raw_fd(&parent_owned),
+            &c_leaf,
+        )
+    }
+
     /// What a hard link from `rel` must copy up. linkat on a directory is the
     /// kernel's EPERM to give; staging it would leave a meaningless empty dir.
     pub fn link_copy_up(&self, rel: String) -> CopyUp {
@@ -2096,23 +2213,93 @@ impl SeccompCowBranch {
 
     /// The merged view's refusal of a rename, if any.
     pub fn check_rename(&self, old_path: &str, new_path: &str) -> Result<(), i32> {
+        self.check_rename_flags(old_path, new_path, 0, false, false)
+    }
+
+    /// Flag- and trailing-slash-aware merged-view check for rename / renameat2.
+    pub fn check_rename_flags(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        flags: libc::c_uint,
+        old_trailing_slash: bool,
+        new_trailing_slash: bool,
+    ) -> Result<(), i32> {
+        crate::seccomp::notif::validate_rename_flags(flags)?;
+        if flags & crate::sys::fs::RENAME_WHITEOUT != 0 {
+            return Err(libc::EPERM);
+        }
         match (self.safe_rel(old_path), self.safe_rel(new_path)) {
-            (Some(old_rel), Some(new_rel)) => self.check_rename_rel(&old_rel, &new_rel),
+            (Some(old_rel), Some(new_rel)) => self.check_rename_rel_flags(
+                &old_rel,
+                &new_rel,
+                flags,
+                old_trailing_slash,
+                new_trailing_slash,
+            ),
             _ => Ok(()),
         }
     }
 
-    fn check_rename_rel(&self, old_rel: &str, new_rel: &str) -> Result<(), i32> {
+    fn check_rename_rel_flags(
+        &self,
+        old_rel: &str,
+        new_rel: &str,
+        flags: libc::c_uint,
+        old_trailing_slash: bool,
+        new_trailing_slash: bool,
+    ) -> Result<(), i32> {
+        if old_rel.is_empty() || new_rel.is_empty() {
+            return Err(libc::EBUSY);
+        }
         let src_is_dir = match self.merged_entry_is_dir(old_rel) {
             Some(d) => d,
             None => return Err(libc::ENOENT),
         };
+        let is_exchange = flags & crate::sys::fs::RENAME_EXCHANGE != 0;
+        if old_trailing_slash && !src_is_dir {
+            return Err(libc::ENOTDIR);
+        }
+        if new_trailing_slash && !is_exchange && !src_is_dir {
+            return Err(libc::ENOTDIR);
+        }
+        let dest_kind = self.merged_entry_is_dir(new_rel);
+        if new_trailing_slash && dest_kind == Some(false) {
+            return Err(libc::ENOTDIR);
+        }
+        if old_rel == new_rel {
+            if flags & crate::sys::fs::RENAME_NOREPLACE != 0 {
+                return Err(libc::EEXIST);
+            }
+            return Ok(());
+        }
+        if Path::new(new_rel).starts_with(Path::new(old_rel)) {
+            return Err(if src_is_dir {
+                libc::EINVAL
+            } else {
+                libc::ENOTDIR
+            });
+        }
+        if flags & crate::sys::fs::RENAME_EXCHANGE != 0 {
+            let dest_is_dir = dest_kind.ok_or(libc::ENOENT)?;
+            if Path::new(old_rel).starts_with(Path::new(new_rel)) {
+                return Err(if dest_is_dir {
+                    libc::EINVAL
+                } else {
+                    libc::ENOTDIR
+                });
+            }
+            return Ok(());
+        }
+        if flags & crate::sys::fs::RENAME_NOREPLACE != 0 && dest_kind.is_some() {
+            return Err(libc::EEXIST);
+        }
         // Destination semantics come from the merged view: renaming onto an
         // existing directory must replace it or refuse, never publish the
         // union of the renamed tree and the pre-existing one (issue #160
         // review). The kernel cannot give these answers because it sees only
         // one layer at a time.
-        if let Some(dest_is_dir) = self.merged_entry_is_dir(new_rel) {
+        if let Some(dest_is_dir) = dest_kind {
             match (src_is_dir, dest_is_dir) {
                 (false, true) => return Err(libc::EISDIR),
                 (true, false) => return Err(libc::ENOTDIR),
@@ -2125,14 +2312,20 @@ impl SeccompCowBranch {
         Ok(())
     }
 
-    /// Handle rename.
-    ///
-    /// Returns `Ok(true)` on success, `Ok(false)` when the branch does not
-    /// handle the path, or `Err(errno)` when the merged view forbids the
-    /// rename (ENOENT for an absent or whiteouted source, ENOTEMPTY for a
-    /// non-empty directory destination, EISDIR/ENOTDIR for type mismatches,
-    /// ENOSPC for quota).
+    /// Handle rename (`flags == 0`, no trailing slash distinction).
     pub fn handle_rename(&mut self, old_path: &str, new_path: &str) -> Result<bool, i32> {
+        self.handle_rename_flags(old_path, new_path, 0, false, false)
+    }
+
+    /// Handle rename with `renameat2` flags and trailing-slash semantics.
+    pub fn handle_rename_flags(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+        flags: libc::c_uint,
+        old_trailing_slash: bool,
+        new_trailing_slash: bool,
+    ) -> Result<bool, i32> {
         let old_rel = match self.safe_rel(old_path) {
             Some(r) => r,
             None => return Ok(false),
@@ -2141,24 +2334,39 @@ impl SeccompCowBranch {
             Some(r) => r,
             None => return Ok(false),
         };
+        self.check_rename_rel_flags(
+            &old_rel,
+            &new_rel,
+            flags,
+            old_trailing_slash,
+            new_trailing_slash,
+        )?;
+        if old_rel == new_rel {
+            return Ok(true);
+        }
+        self.touch_parents(&old_rel);
+        self.touch(&old_rel);
         self.touch_parents(&new_rel);
         self.touch(&new_rel);
-        self.check_rename_rel(&old_rel, &new_rel)?;
-        // The dispatcher copied the tree; a missing source would let the
-        // rename lose it.
+        // The dispatcher copied the tree; a missing source (or dest for
+        // RENAME_EXCHANGE) would let the rename lose it.
         if !self.upper_has(&old_rel) {
             return Err(libc::EIO);
+        }
+        if flags & crate::sys::fs::RENAME_EXCHANGE != 0 && !self.upper_has(&new_rel) {
+            return Err(libc::EIO);
+        }
+        if let Some(p) = parent_rel(&old_rel) {
+            let _ = crate::sys::fs::mkdirp_in_root(&self.upper, p, 0o755);
         }
         if let Some(p) = parent_rel(&new_rel) {
             let _ = crate::sys::fs::mkdirp_in_root(&self.upper, p, 0o755);
         }
-        if crate::sys::fs::renameat_in_root(&self.upper, &old_rel, &new_rel).is_err() {
-            return Ok(false);
-        }
+        crate::sys::fs::renameat2_in_root(&self.upper, &old_rel, &new_rel, flags)?;
         // A surviving lower entry under either name gets a whiteout: the
-        // source so it stops existing, the destination so commit removes it
-        // before publishing the renamed entry instead of merging into it.
-        // The staged upper entry shadows the destination whiteout until then.
+        // source so it stops existing (or stays swapped for RENAME_EXCHANGE),
+        // the destination so commit removes it before publishing the renamed
+        // entry instead of merging into it.
         if crate::sys::fs::statat_in_root(&self.workdir, &old_rel, false).is_ok() {
             self.mark_deleted(&old_rel);
         }
@@ -3206,16 +3414,14 @@ impl Drop for SeccompCowBranch {
 #[cfg(test)]
 impl SeccompCowBranch {
     pub fn copy_up_now(&mut self, need: CopyUp) -> Result<(), BranchError> {
-        let rels = match need {
-            CopyUp::Nothing => return Ok(()),
-            CopyUp::Entry(rel) => vec![rel],
-            CopyUp::Tree(root) => {
-                Self::lower_tree(&self.workdir, &root).map_err(|e| BranchError::Io {
-                    operation: "walk lower",
-                    source: std::io::Error::from_raw_os_error(e),
-                })?
-            }
-        };
+        let rels =
+            Self::collect_copy_up_rels(&self.workdir, need).map_err(|e| BranchError::Io {
+                operation: "walk lower",
+                source: std::io::Error::from_raw_os_error(e),
+            })?;
+        if rels.is_empty() {
+            return Ok(());
+        }
         for (rel, plan) in self.prepare_copies(&rels)? {
             if let CowCopyPlan::NeedsCopy {
                 file_size, ticket, ..
@@ -8997,5 +9203,106 @@ mod tests {
             vec![111, 222],
             "one sweep of the per-uid base must span both pids"
         );
+    }
+
+    #[test]
+    fn cow_walk_resolves_upper_and_lower_symlink_before_dotdot() {
+        let workdir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(workdir.path()).unwrap();
+        fs::create_dir_all(ws.join("parent/secretdir")).unwrap();
+        fs::write(ws.join("parent/secretdir/s.txt"), "TOP_SECRET").unwrap();
+        fs::create_dir_all(ws.join("x")).unwrap();
+        fs::create_dir_all(ws.join("d/sub")).unwrap();
+        std::os::unix::fs::symlink(ws.join("x"), ws.join("d/lower_l")).unwrap();
+
+        let mut branch = SeccompCowBranch::create(&ws, None, 0).unwrap();
+        // Upper-only relative symlink without `..`: d/upper_sub -> sub (inside d)
+        assert!(branch
+            .handle_symlink("sub", &ws.join("d/upper_sub").to_string_lossy())
+            .unwrap());
+        // Upper-only symlink containing `..`: placed directly in upper layer (as kernel fallback does)
+        fs::create_dir_all(branch.upper_dir().join("d")).unwrap();
+        std::os::unix::fs::symlink("../x", branch.upper_dir().join("d/upper_l")).unwrap();
+
+        let w_lower = branch
+            .walk(&ws.join("d/lower_l/..").to_string_lossy(), true)
+            .unwrap();
+        assert_eq!(w_lower.result, Ok(Some(libc::S_IFDIR)));
+        assert_eq!(Path::new(&w_lower.path), ws.as_path());
+
+        let w_upper_sub = branch
+            .walk(&ws.join("d/upper_sub/..").to_string_lossy(), true)
+            .unwrap();
+        assert_eq!(w_upper_sub.result, Ok(Some(libc::S_IFDIR)));
+        assert_eq!(Path::new(&w_upper_sub.path), ws.join("d").as_path());
+        assert!(w_upper_sub.merged);
+
+        let w_upper = branch
+            .walk(&ws.join("d/upper_l/..").to_string_lossy(), true)
+            .unwrap();
+        assert_eq!(w_upper.result, Ok(Some(libc::S_IFDIR)));
+        assert_eq!(Path::new(&w_upper.path), ws.as_path());
+        assert!(w_upper.merged);
+    }
+
+    #[test]
+    fn cow_rename_flags_exchange_and_noreplace() {
+        let workdir = tempfile::tempdir().unwrap();
+        let ws = workdir.path();
+        fs::create_dir_all(ws.join("dir_a")).unwrap();
+        fs::create_dir_all(ws.join("dir_b")).unwrap();
+        fs::write(ws.join("dir_a/a.txt"), "alpha").unwrap();
+        fs::write(ws.join("dir_b/b.txt"), "beta").unwrap();
+
+        let mut branch = SeccompCowBranch::create(ws, None, 0).unwrap();
+        let pa = ws.join("dir_a").to_string_lossy().into_owned();
+        let pb = ws.join("dir_b").to_string_lossy().into_owned();
+
+        // RENAME_NOREPLACE rejects existing destination.
+        assert_eq!(
+            branch.check_rename_flags(&pa, &pb, crate::sys::fs::RENAME_NOREPLACE, false, false),
+            Err(libc::EEXIST)
+        );
+        // Trailing slash on non-dir fails with ENOTDIR; EXCHANGE with existing dir/ is allowed.
+        fs::write(ws.join("f.txt"), "f").unwrap();
+        let pf = ws.join("f.txt").to_string_lossy().into_owned();
+        assert_eq!(
+            branch.check_rename_flags(&pf, &ws.join("g").to_string_lossy(), 0, true, false),
+            Err(libc::ENOTDIR)
+        );
+        assert_eq!(
+            branch.check_rename_flags(&pf, &pb, 0, false, true),
+            Err(libc::ENOTDIR)
+        );
+        assert_eq!(
+            branch.check_rename_flags(&pf, &pb, crate::sys::fs::RENAME_EXCHANGE, false, true),
+            Ok(())
+        );
+        assert_eq!(
+            branch.check_rename_flags(
+                &pf,
+                &ws.join("g").to_string_lossy(),
+                crate::sys::fs::RENAME_WHITEOUT,
+                false,
+                false
+            ),
+            Err(libc::EPERM)
+        );
+
+        // RENAME_EXCHANGE copies up both lower directories and swaps them.
+        let old_rel = branch.safe_rel(&pa).unwrap();
+        let new_rel = branch.safe_rel(&pb).unwrap();
+        let need =
+            branch.rename_copy_up_flags(old_rel, Some(new_rel), crate::sys::fs::RENAME_EXCHANGE);
+        branch.copy_up_now(need).unwrap();
+        branch
+            .handle_rename_flags(&pa, &pb, crate::sys::fs::RENAME_EXCHANGE, false, false)
+            .unwrap();
+        assert!(branch.upper_dir().join("dir_a/b.txt").exists());
+        assert!(!branch.upper_dir().join("dir_a/a.txt").exists());
+        assert!(branch.is_deleted("dir_a/a.txt"));
+        assert!(branch.upper_dir().join("dir_b/a.txt").exists());
+        assert!(!branch.upper_dir().join("dir_b/b.txt").exists());
+        assert!(branch.is_deleted("dir_b/b.txt"));
     }
 }

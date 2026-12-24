@@ -739,6 +739,26 @@ pub(crate) fn file_id_of_fd(fd: std::os::unix::io::RawFd) -> Option<FileId> {
     })
 }
 
+/// Identity of the directory entry `(dirfd, name)` without following a final
+/// symlink. Used for `rename` targets so renaming a symlink that points to a
+/// denied file only inspects the link inode itself, while hardlinks still share
+/// the target inode identity.
+pub(crate) fn file_id_at_nofollow(
+    dirfd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+) -> Option<FileId> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return None;
+    }
+    let (handle_type, handle) = crate::sys::fs::file_handle(dirfd, name, 0)?;
+    Some(FileId {
+        dev: st.st_dev as u64,
+        handle_type,
+        handle,
+    })
+}
+
 impl DeniedSet {
     /// Deny `path` (and its subtree, by prefix). Also captures the file's
     /// handle identity if it exists now, so the deny still applies after the
@@ -775,6 +795,23 @@ impl DeniedSet {
             denied
                 .iter()
                 .any(|d| path.starts_with(std::path::Path::new(d)))
+        })
+    }
+
+    /// True if `path` is an ancestor of (or equal to) any denied path.
+    ///
+    /// Renaming an ancestor directory would move nested denied paths to a
+    /// new lexical location outside their prefix rules, so rename syscalls
+    /// must reject targets matching this predicate.
+    pub fn is_ancestor_of_denied(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        self.paths.read().map_or(false, |denied| {
+            let path = std::path::Path::new(path);
+            denied
+                .iter()
+                .any(|d| std::path::Path::new(d).starts_with(path))
         })
     }
 
@@ -835,6 +872,11 @@ impl PolicyFnState {
     /// Check if a path is at or beneath a denied path.
     pub fn is_path_denied(&self, path: &str) -> bool {
         self.denied.is_path_denied(path)
+    }
+
+    /// Check if a path is an ancestor of (or equal to) any denied path.
+    pub fn is_ancestor_of_denied(&self, path: &str) -> bool {
+        self.denied.is_ancestor_of_denied(path)
     }
 
     /// Check if an opened file's handle identity is denied.
@@ -1219,5 +1261,53 @@ mod tests {
         let layers =
             ns.effective_network_policy(std::process::id(), crate::sandbox::Protocol::Tcp, None);
         assert!(layers.denies_everything());
+    }
+
+    #[test]
+    fn denied_set_detects_ancestor_paths_component_wise() {
+        let denied = DeniedSet::default();
+        denied.deny("/ws/parent/secretdir");
+
+        assert!(denied.is_ancestor_of_denied("/ws/parent"));
+        assert!(denied.is_ancestor_of_denied("/ws/parent/"));
+        assert!(denied.is_ancestor_of_denied("/ws"));
+        assert!(denied.is_ancestor_of_denied("/ws/parent/secretdir"));
+
+        assert!(!denied.is_ancestor_of_denied("/ws/parent2"));
+        assert!(!denied.is_ancestor_of_denied("/ws/sibling"));
+        assert!(!denied.is_ancestor_of_denied("/ws/parent/secretdir/s.txt"));
+        assert!(!denied.is_ancestor_of_denied(""));
+    }
+
+    #[test]
+    fn file_id_at_nofollow_matches_hardlink_not_symlink() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("target.txt");
+        let hard = tmp.path().join("hard.txt");
+        let sym = tmp.path().join("sym.txt");
+        std::fs::write(&target, "secret").unwrap();
+        std::fs::hard_link(&target, &hard).unwrap();
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+
+        let Some(target_id) = file_id_of_path(&target.to_string_lossy()) else {
+            return;
+        };
+        let c_dir = std::ffi::CString::new(tmp.path().as_os_str().as_bytes()).unwrap();
+        let raw_fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_fd >= 0);
+        let dirfd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let c_hard = std::ffi::CString::new("hard.txt").unwrap();
+        let c_sym = std::ffi::CString::new("sym.txt").unwrap();
+        assert!(file_id_at_nofollow(dirfd.as_raw_fd(), &c_hard) == Some(target_id.clone()));
+        assert!(file_id_at_nofollow(dirfd.as_raw_fd(), &c_sym) != Some(target_id));
     }
 }

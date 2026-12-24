@@ -47,8 +47,10 @@
 //! fchdir), or reached only after a fault that makes the kernel fail the
 //! same syscall the same way. A new handler must keep to one of those two.
 
-use std::ffi::CString;
+use std::collections::VecDeque;
+use std::ffi::{CString, OsStr};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -111,6 +113,13 @@ impl<'a> ChrootCtx<'a> {
 impl ChrootCtx<'_> {
     fn is_denied(&self, virtual_path: &Path) -> bool {
         self.denied.iter().any(|p| virtual_path.starts_with(p))
+    }
+
+    fn is_ancestor_of_denied(&self, virtual_path: &Path) -> bool {
+        if virtual_path.as_os_str().is_empty() {
+            return false;
+        }
+        self.denied.iter().any(|d| d.starts_with(virtual_path))
     }
 
     /// Check if `virtual_path` is allowed for reading.
@@ -211,6 +220,16 @@ impl ChrootCtx<'_> {
     /// Resolve against mounts without following a final symlink.
     fn resolve_mount_nofollow(&self, virtual_path: &str) -> Option<(PathBuf, PathBuf)> {
         self.resolve_mount_with(virtual_path, resolve_in_root_nofollow)
+    }
+
+    /// Return the host mount directory if `virtual_path` matches a mount
+    /// point directly (`sub_path == "/"`).
+    fn exact_mount_host(&self, virtual_path: &Path) -> Option<&Path> {
+        self.mounts
+            .iter()
+            .filter(|(vp, _)| vp == virtual_path)
+            .map(|(_, hp)| hp.as_path())
+            .last()
     }
 
     /// Inverse: given a host path, return the virtual path.
@@ -393,10 +412,16 @@ fn canon_proc_cwd(virtual_path: &str, ctx: &ChrootCtx<'_>) -> String {
     let Some((pid, tail)) = proc_cwd_link_pid(virtual_path) else {
         return virtual_path.to_string();
     };
-    match ctx.processes.virtual_cwd(pid) {
-        Some(cwd) => format!("{}{}", cwd.to_string_lossy(), tail),
-        None => virtual_path.to_string(),
+    if let Some(cwd) = ctx.processes.virtual_cwd(pid) {
+        return format!("{}{}", cwd.to_string_lossy(), tail);
     }
+    if let Some(v) = std::fs::read_link(format!("/proc/{}/cwd", pid))
+        .ok()
+        .and_then(|host| ctx.host_to_virtual(&host))
+    {
+        return format!("{}{}", v.to_string_lossy(), tail);
+    }
+    virtual_path.to_string()
 }
 
 /// Build the full virtual path from dirfd + relative path.
@@ -596,21 +621,429 @@ fn read_and_resolve_existing(
     Ok((path, host_path, virtual_path))
 }
 
-/// Perform a libc syscall on a host path; return ReturnValue(0) or Errno.
-fn rename_on_host(old_host: &Path, new_host: &Path) -> NotifAction {
-    let c_old = match path_cstr(old_host, libc::EINVAL) {
-        Ok(c) => c,
-        Err(a) => return a,
-    };
-    let c_new = match path_cstr(new_host, libc::EINVAL) {
-        Ok(c) => c,
-        Err(a) => return a,
-    };
-    if unsafe { libc::rename(c_old.as_ptr(), c_new.as_ptr()) } < 0 {
-        NotifAction::Errno(last_errno(libc::EIO))
-    } else {
-        NotifAction::ReturnValue(0)
+#[cfg(feature = "cow")]
+type ChrootCowRef<'a> = Option<&'a crate::cow::seccomp::SeccompCowBranch>;
+#[cfg(not(feature = "cow"))]
+type ChrootCowRef<'a> = Option<&'a ()>;
+
+struct PinnedChrootRenameTarget {
+    parent_fd: OwnedFd,
+    pin_fd_path: Option<PathBuf>,
+    parent_vp: PathBuf,
+    entry_host: PathBuf,
+    entry_vp: PathBuf,
+    leaf_cstr: CString,
+    trailing_slash: bool,
+}
+
+fn push_bytes_components_front(todo: &mut VecDeque<Vec<u8>>, bytes: &[u8]) {
+    let mut parts: Vec<Vec<u8>> = bytes
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_vec())
+        .collect();
+    while let Some(part) = parts.pop() {
+        todo.push_front(part);
     }
+}
+
+fn push_bytes_components_back(todo: &mut VecDeque<Vec<u8>>, bytes: &[u8]) {
+    for part in bytes.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+        todo.push_back(part.to_vec());
+    }
+}
+
+fn chroot_fd_to_virtual(
+    pid: u32,
+    target_fd: i32,
+    ctx: &ChrootCtx<'_>,
+    cow: ChrootCowRef<'_>,
+) -> Result<PathBuf, i32> {
+    let raw =
+        std::fs::read_link(format!("/proc/{}/fd/{}", pid, target_fd)).map_err(|_| libc::ENOENT)?;
+    #[cfg(feature = "cow")]
+    let mapped = if let Some(c) = cow {
+        if let Ok(rel) = raw.strip_prefix(c.upper_dir()) {
+            c.workdir().join(rel)
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    #[cfg(not(feature = "cow"))]
+    let mapped = {
+        let _ = cow;
+        raw
+    };
+    ctx.host_to_virtual(&mapped).ok_or(libc::ENOTDIR)
+}
+
+fn open_chroot_dir_at_vp(
+    ctx: &ChrootCtx<'_>,
+    vp: &Path,
+    cow: ChrootCowRef<'_>,
+) -> Result<(OwnedFd, PathBuf), i32> {
+    let vp_str = vp.to_str().unwrap_or("/");
+    let confined = confine(vp_str);
+    let (base_root, sub_str, unwalked_host) =
+        if let Some((mount_hp, sub)) = ctx.mount_target(&confined) {
+            let rel = sub.trim_start_matches('/');
+            let host = if rel.is_empty() {
+                mount_hp.to_path_buf()
+            } else {
+                mount_hp.join(rel)
+            };
+            (mount_hp, sub, host)
+        } else {
+            let rel = confined
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .to_string();
+            let host = if rel.is_empty() {
+                ctx.root.to_path_buf()
+            } else {
+                ctx.root.join(&rel)
+            };
+            let sub = format!("/{}", rel);
+            (ctx.root, sub, host)
+        };
+
+    #[cfg(feature = "cow")]
+    if let Some(c) = cow {
+        let host_str = unwalked_host.to_string_lossy();
+        if let Some(rel) = c.safe_rel(&host_str) {
+            match c.lookup_entry(&rel)? {
+                Some((kind, true)) if kind == libc::S_IFDIR => {
+                    let arg = if rel.is_empty() { "." } else { rel.as_str() };
+                    let raw = openat2_in_root(
+                        c.upper_dir(),
+                        arg,
+                        libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        0,
+                    )?;
+                    return Ok((unsafe { OwnedFd::from_raw_fd(raw) }, unwalked_host));
+                }
+                Some((kind, false)) if kind == libc::S_IFDIR => {
+                    let arg = if rel.is_empty() { "." } else { rel.as_str() };
+                    let raw = openat2_in_root(
+                        c.workdir(),
+                        arg,
+                        libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        0,
+                    )?;
+                    return Ok((unsafe { OwnedFd::from_raw_fd(raw) }, unwalked_host));
+                }
+                Some(_) => return Err(libc::ENOTDIR),
+                None => return Err(libc::ENOENT),
+            }
+        }
+    }
+    #[cfg(not(feature = "cow"))]
+    let _ = cow;
+
+    let raw = openat2_in_root(
+        base_root,
+        &sub_str,
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+    )?;
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let host =
+        std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap_or(unwalked_host);
+    Ok((fd, host))
+}
+
+fn is_proc_magic_link_name(name: &[u8]) -> bool {
+    matches!(name, b"cwd" | b"root" | b"exe")
+}
+
+/// Pin the parent directory of a rename path inside the chroot without
+/// collapsing `..` before symlinks are resolved.
+fn pin_rename_target_in_chroot(
+    notif: &SeccompNotif,
+    dirfd: i64,
+    raw: &[u8],
+    ctx: &ChrootCtx<'_>,
+    cow: ChrootCowRef<'_>,
+) -> Result<PinnedChrootRenameTarget, i32> {
+    if raw.is_empty() {
+        return Err(libc::ENOENT);
+    }
+    let Some((parent_bytes, leaf_bytes, leaf_trimmed_bytes)) =
+        crate::sys::fs::split_parent_and_leaf_bytes(raw)
+    else {
+        let root_vp = Path::new("/");
+        if ctx.is_denied(root_vp) || ctx.is_ancestor_of_denied(root_vp) || !ctx.can_write(root_vp) {
+            return Err(libc::EACCES);
+        }
+        return Err(libc::EBUSY);
+    };
+
+    let tid = notif.pid;
+    let tgid = ctx
+        .processes
+        .tgid_of(tid as i32)
+        .map(|t| t as u32)
+        .unwrap_or_else(|| crate::seccomp::notif::tgid_of(tid).unwrap_or(tid));
+
+    let mut todo: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut cur_vp = match parent_bytes {
+        None => {
+            let dirfd32 = dirfd as i32;
+            if dirfd32 == libc::AT_FDCWD {
+                virtual_cwd_of(notif, ctx).ok_or(libc::ENOENT)?
+            } else {
+                chroot_fd_to_virtual(tid, dirfd32, ctx, cow).map_err(|e| {
+                    if e == libc::ENOENT {
+                        libc::EBADF
+                    } else {
+                        e
+                    }
+                })?
+            }
+        }
+        Some(pb) if pb.starts_with(b"/") => {
+            use crate::seccomp::notif::{rewrite_own_magic_prefix, MagicBase};
+            if let Some((base, tail)) = rewrite_own_magic_prefix(pb, tid, tgid) {
+                push_bytes_components_back(&mut todo, &tail);
+                match base {
+                    MagicBase::ChildCwd => virtual_cwd_of(notif, ctx).ok_or(libc::ENOENT)?,
+                    MagicBase::HostRoot => PathBuf::from("/"),
+                    MagicBase::ChildFd(n) => chroot_fd_to_virtual(tid, n, ctx, cow)?,
+                }
+            } else {
+                push_bytes_components_back(&mut todo, pb);
+                PathBuf::from("/")
+            }
+        }
+        Some(pb) => {
+            push_bytes_components_back(&mut todo, pb);
+            let dirfd32 = dirfd as i32;
+            if dirfd32 == libc::AT_FDCWD {
+                virtual_cwd_of(notif, ctx).ok_or(libc::ENOENT)?
+            } else {
+                chroot_fd_to_virtual(tid, dirfd32, ctx, cow).map_err(|e| {
+                    if e == libc::ENOENT {
+                        libc::EBADF
+                    } else {
+                        e
+                    }
+                })?
+            }
+        }
+    };
+
+    let (mut cur_fd, mut cur_host) = open_chroot_dir_at_vp(ctx, &cur_vp, cow)?;
+    let mut links = 0usize;
+
+    while let Some(comp) = todo.pop_front() {
+        if comp.is_empty() || comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            if cur_vp != Path::new("/") {
+                cur_vp.pop();
+                if cur_vp.as_os_str().is_empty() {
+                    cur_vp = PathBuf::from("/");
+                }
+            }
+            let (fd, host) = open_chroot_dir_at_vp(ctx, &cur_vp, cow)?;
+            cur_fd = fd;
+            cur_host = host;
+            continue;
+        }
+        if comp.contains(&b'/') {
+            return Err(libc::EINVAL);
+        }
+        // Refuse un-rewritten procfs magic-link traversal (other pids, /proc/self/exe,
+        // or links pointing into host /proc/<pid>/{cwd,root}) matching RESOLVE_NO_MAGICLINKS.
+        if cur_vp.starts_with("/proc") && is_proc_magic_link_name(&comp) {
+            return Err(libc::ELOOP);
+        }
+
+        let name_os = OsStr::from_bytes(&comp);
+        let next_vp = cur_vp.join(name_os);
+
+        // Entering an exact mount point switches (cur_fd, cur_host, cur_vp) to that mount.
+        if let Some(_mount_hp) = ctx.exact_mount_host(&next_vp) {
+            cur_vp = next_vp;
+            let (fd, host) = open_chroot_dir_at_vp(ctx, &cur_vp, cow)?;
+            cur_fd = fd;
+            cur_host = host;
+            continue;
+        }
+
+        // If currently inside a COW branch, query merged upper -> whiteout -> lower view.
+        #[cfg(feature = "cow")]
+        if let Some(c) = cow {
+            let cur_host_str = cur_host.to_string_lossy();
+            if let Some(cur_rel) = c.safe_rel(&cur_host_str) {
+                let comp_str = std::str::from_utf8(&comp).map_err(|_| libc::EINVAL)?;
+                let next_rel = if cur_rel.is_empty() {
+                    comp_str.to_string()
+                } else {
+                    format!("{}/{}", cur_rel, comp_str)
+                };
+                match c.lookup_entry(&next_rel)? {
+                    Some((libc::S_IFDIR, _)) => {
+                        cur_vp = next_vp;
+                        let (fd, host) = open_chroot_dir_at_vp(ctx, &cur_vp, cow)?;
+                        cur_fd = fd;
+                        cur_host = host;
+                        continue;
+                    }
+                    Some((libc::S_IFLNK, from_upper)) => {
+                        links += 1;
+                        if links > 40 {
+                            return Err(libc::ELOOP);
+                        }
+                        let target = c.readlink_merged(&next_rel, from_upper)?;
+                        if target.starts_with(b"/") {
+                            use crate::seccomp::notif::{rewrite_own_magic_prefix, MagicBase};
+                            if let Some((base, tail)) = rewrite_own_magic_prefix(&target, tid, tgid)
+                            {
+                                push_bytes_components_front(&mut todo, &tail);
+                                cur_vp = match base {
+                                    MagicBase::ChildCwd => {
+                                        virtual_cwd_of(notif, ctx).ok_or(libc::ENOENT)?
+                                    }
+                                    MagicBase::HostRoot => PathBuf::from("/"),
+                                    MagicBase::ChildFd(n) => {
+                                        chroot_fd_to_virtual(tid, n, ctx, cow)?
+                                    }
+                                };
+                            } else {
+                                push_bytes_components_front(&mut todo, &target);
+                                cur_vp = PathBuf::from("/");
+                            }
+                            let (fd, host) = open_chroot_dir_at_vp(ctx, &cur_vp, cow)?;
+                            cur_fd = fd;
+                            cur_host = host;
+                        } else {
+                            push_bytes_components_front(&mut todo, &target);
+                        }
+                        continue;
+                    }
+                    Some(_) => return Err(libc::ENOTDIR),
+                    None => return Err(libc::ENOENT),
+                }
+            }
+        }
+
+        // Standard chroot step: pin the single component without following symlinks.
+        let c_comp = CString::new(comp.clone()).map_err(|_| libc::EINVAL)?;
+        let entry_fd = crate::seccomp::notif::openat2_at(
+            cur_fd.as_raw_fd(),
+            &c_comp,
+            (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+            0,
+            RESOLVE_NO_SYMLINKS | 0x08, /* RESOLVE_BENEATH */
+        )?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(entry_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(last_errno(libc::EIO));
+        }
+        let step_host = std::fs::read_link(format!("/proc/self/fd/{}", entry_fd.as_raw_fd()))
+            .unwrap_or_else(|_| cur_host.join(name_os));
+        #[cfg(feature = "cow")]
+        if let Some(c) = cow {
+            if let Some(rel) = c.safe_rel(&step_host.to_string_lossy()) {
+                if !rel.is_empty() && c.lookup_entry(&rel)?.is_none() {
+                    return Err(libc::ENOENT);
+                }
+            }
+        }
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                cur_vp = next_vp;
+                cur_host = step_host;
+                cur_fd = entry_fd;
+            }
+            libc::S_IFLNK => {
+                links += 1;
+                if links > 40 {
+                    return Err(libc::ELOOP);
+                }
+                let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+                let n = unsafe {
+                    libc::readlinkat(
+                        cur_fd.as_raw_fd(),
+                        c_comp.as_ptr(),
+                        buf.as_mut_ptr() as *mut libc::c_char,
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    return Err(last_errno(libc::EIO));
+                }
+                if n as usize >= buf.len() {
+                    return Err(libc::ENAMETOOLONG);
+                }
+                buf.truncate(n as usize);
+                if buf.starts_with(b"/") {
+                    use crate::seccomp::notif::{rewrite_own_magic_prefix, MagicBase};
+                    if let Some((base, tail)) = rewrite_own_magic_prefix(&buf, tid, tgid) {
+                        push_bytes_components_front(&mut todo, &tail);
+                        cur_vp = match base {
+                            MagicBase::ChildCwd => {
+                                virtual_cwd_of(notif, ctx).ok_or(libc::ENOENT)?
+                            }
+                            MagicBase::HostRoot => PathBuf::from("/"),
+                            MagicBase::ChildFd(fd_n) => chroot_fd_to_virtual(tid, fd_n, ctx, cow)?,
+                        };
+                    } else {
+                        push_bytes_components_front(&mut todo, &buf);
+                        cur_vp = PathBuf::from("/");
+                    }
+                    let (fd, host) = open_chroot_dir_at_vp(ctx, &cur_vp, cow)?;
+                    cur_fd = fd;
+                    cur_host = host;
+                } else {
+                    push_bytes_components_front(&mut todo, &buf);
+                }
+            }
+            _ => return Err(libc::ENOTDIR),
+        }
+    }
+
+    if leaf_trimmed_bytes == b"." || leaf_trimmed_bytes == b".." {
+        if ctx.is_denied(&cur_vp) || ctx.is_ancestor_of_denied(&cur_vp) || !ctx.can_write(&cur_vp) {
+            return Err(libc::EACCES);
+        }
+        return Err(libc::EBUSY);
+    }
+
+    let pin_fd_path = std::fs::read_link(format!("/proc/self/fd/{}", cur_fd.as_raw_fd())).ok();
+    let leaf_cstr = CString::new(leaf_bytes).map_err(|_| libc::EINVAL)?;
+    let leaf_os = OsStr::from_bytes(leaf_trimmed_bytes);
+    let entry_vp = cur_vp.join(leaf_os);
+    let entry_host = cur_host.join(leaf_os);
+    let trailing_slash = leaf_bytes.len() > leaf_trimmed_bytes.len();
+    Ok(PinnedChrootRenameTarget {
+        parent_fd: cur_fd,
+        pin_fd_path,
+        parent_vp: cur_vp,
+        entry_host,
+        entry_vp,
+        leaf_cstr,
+        trailing_slash,
+    })
+}
+
+fn check_chroot_rename_policy(
+    target: &PinnedChrootRenameTarget,
+    ctx: &ChrootCtx<'_>,
+) -> Result<(), i32> {
+    if ctx.is_denied(&target.entry_vp)
+        || ctx.is_ancestor_of_denied(&target.entry_vp)
+        || ctx.is_denied(&target.parent_vp)
+        || !ctx.can_write(&target.parent_vp)
+        || !ctx.can_write(&target.entry_vp)
+    {
+        return Err(libc::EACCES);
+    }
+    Ok(())
 }
 
 fn chown_on_host(host: &Path, uid: u32, gid: u32, nofollow: bool) -> NotifAction {
@@ -1527,68 +1960,125 @@ pub(crate) async fn handle_chroot_write(
         return on_host();
     }
 
-    // renameat carries the same (olddirfd, oldpath, newdirfd, newpath) slots
-    // as renameat2 and differs only by the flags argument, which this handler
-    // does not read.
     if nr == libc::SYS_renameat2 || Some(nr) == crate::arch::sys_renameat() {
-        let old_path = match read_path(notif, notif.data.args[1], notif_fd) {
-            Some(p) => p,
-            None => return NotifAction::Continue,
+        let flags = if nr == libc::SYS_renameat2 {
+            (notif.data.args[4] & 0xffff_ffff) as libc::c_uint
+        } else {
+            0
         };
-        let new_path = match read_path(notif, notif.data.args[3], notif_fd) {
-            Some(p) => p,
-            None => return NotifAction::Continue,
-        };
-        // rename(2) moves the names themselves: a symlink on either side is
-        // renamed, not chased.
-        let (old_host, old_vp) =
-            match resolve_chroot_path_nofollow(notif, notif.data.args[0] as i64, &old_path, ctx) {
-                Some(r) => r,
-                None => return NotifAction::Errno(libc::EACCES),
-            };
-        let (new_host, new_vp) =
-            match resolve_chroot_path_nofollow(notif, notif.data.args[2] as i64, &new_path, ctx) {
-                Some(r) => r,
-                None => return NotifAction::Errno(libc::EACCES),
-            };
-        if !ctx.can_write(&old_vp) || !ctx.can_write(&new_vp) {
-            return NotifAction::Errno(libc::EACCES);
+        if let Err(errno) = crate::seccomp::notif::validate_rename_flags(flags) {
+            return NotifAction::Errno(errno);
         }
+        let old_raw = match crate::seccomp::notif::read_child_cstr_bytes(
+            notif_fd,
+            notif.id,
+            notif.pid,
+            notif.data.args[1],
+            libc::PATH_MAX as usize,
+        ) {
+            Ok(b) => b,
+            Err(errno) => return NotifAction::Errno(errno),
+        };
+        let new_raw = match crate::seccomp::notif::read_child_cstr_bytes(
+            notif_fd,
+            notif.id,
+            notif.pid,
+            notif.data.args[3],
+            libc::PATH_MAX as usize,
+        ) {
+            Ok(b) => b,
+            Err(errno) => return NotifAction::Errno(errno),
+        };
+        let olddirfd = notif.data.args[0] as i64;
+        let newdirfd = notif.data.args[2] as i64;
 
         {
             #[cfg(feature = "cow")]
             let mut cs = cow_state.lock().await;
             #[cfg(feature = "cow")]
+            let cow_ref: ChrootCowRef<'_> = cs.branch.as_ref();
+            #[cfg(not(feature = "cow"))]
+            let cow_ref: ChrootCowRef<'_> = None;
+
+            let old = match pin_rename_target_in_chroot(notif, olddirfd, &old_raw, ctx, cow_ref) {
+                Ok(t) => t,
+                Err(errno) => return NotifAction::Errno(errno),
+            };
+            if let Err(errno) = check_chroot_rename_policy(&old, ctx) {
+                return NotifAction::Errno(errno);
+            }
+
+            let new = match pin_rename_target_in_chroot(notif, newdirfd, &new_raw, ctx, cow_ref) {
+                Ok(t) => t,
+                Err(errno) => return NotifAction::Errno(errno),
+            };
+            if let Err(errno) = check_chroot_rename_policy(&new, ctx) {
+                return NotifAction::Errno(errno);
+            }
+
+            #[cfg(feature = "cow")]
             if let Some(cow) = cs.branch.as_mut() {
-                let old_str = old_host.to_string_lossy().into_owned();
-                if cow.matches(&old_str) {
-                    let new_str = new_host.to_string_lossy().into_owned();
-                    // Refused before the copy, so a refused rename stages nothing.
-                    if let Err(errno) = cow.check_rename(&old_str, &new_str) {
+                let old_str = old.entry_host.to_string_lossy().into_owned();
+                let new_str = new.entry_host.to_string_lossy().into_owned();
+                let old_in_cow = cow.matches(&old_str);
+                let new_in_cow = cow.matches(&new_str);
+                if old_in_cow != new_in_cow {
+                    return NotifAction::Errno(libc::EXDEV);
+                }
+                if old_in_cow {
+                    let old_ts = old.trailing_slash;
+                    let new_ts = new.trailing_slash;
+                    if let Err(errno) =
+                        cow.check_rename_flags(&old_str, &new_str, flags, old_ts, new_ts)
+                    {
                         return NotifAction::Errno(errno);
                     }
-                    let need = cow
-                        .safe_rel(&old_str)
-                        .map_or(crate::cow::seccomp::CopyUp::Nothing, |r| {
-                            cow.rename_copy_up(r)
-                        });
+                    let Some(old_rel) = cow.safe_rel(&old_str) else {
+                        return NotifAction::Errno(libc::EXDEV);
+                    };
+                    let need = cow.rename_copy_up_flags(old_rel, cow.safe_rel(&new_str), flags);
                     return crate::cow::dispatch::after_copy_up(
                         cow_state,
                         crate::cow::dispatch::Caller::of(notif, notif_fd),
                         cow,
                         need,
                         |e| NotifAction::Errno(crate::cow::seccomp::branch_errno(e)),
-                        move |cow| match cow.handle_rename(&old_str, &new_str) {
+                        move |cow| match cow
+                            .handle_rename_flags(&old_str, &new_str, flags, old_ts, new_ts)
+                        {
                             Ok(true) => NotifAction::ReturnValue(0),
                             Err(errno) => NotifAction::Errno(errno),
-                            Ok(false) => rename_on_host(&old_host, &new_host),
+                            Ok(false) => NotifAction::Errno(libc::EXDEV),
                         },
                     );
                 }
             }
-        }
 
-        return rename_on_host(&old_host, &new_host);
+            if crate::seccomp::notif::id_valid(notif_fd, notif.id).is_err() {
+                return NotifAction::Errno(libc::EINTR);
+            }
+            if old.pin_fd_path.is_none()
+                || old.pin_fd_path
+                    != std::fs::read_link(format!("/proc/self/fd/{}", old.parent_fd.as_raw_fd()))
+                        .ok()
+                || new.pin_fd_path.is_none()
+                || new.pin_fd_path
+                    != std::fs::read_link(format!("/proc/self/fd/{}", new.parent_fd.as_raw_fd()))
+                        .ok()
+            {
+                return NotifAction::Errno(libc::EACCES);
+            }
+            return match crate::sys::fs::renameat2_pinned(
+                old.parent_fd.as_raw_fd(),
+                &old.leaf_cstr,
+                new.parent_fd.as_raw_fd(),
+                &new.leaf_cstr,
+                flags,
+            ) {
+                Ok(()) => NotifAction::ReturnValue(0),
+                Err(errno) => NotifAction::Errno(errno),
+            };
+        }
     }
 
     if nr == libc::SYS_symlinkat {
@@ -3088,5 +3578,170 @@ mod mount_ro_tests {
         let c = ctx(&mounts, &ro, &writable, &processes);
         assert!(c.can_read(Path::new("/data/file")));
         assert!(c.can_write(Path::new("/data/file")));
+    }
+
+    #[test]
+    fn chroot_ctx_is_ancestor_of_denied_component_boundaries() {
+        let denied = [PathBuf::from("/work/parent/secretdir")];
+        let processes = Arc::new(ProcessIndex::new());
+        let c = ChrootCtx {
+            root: Path::new("/rootfs"),
+            readable: &[],
+            writable: &[],
+            denied: &denied,
+            mounts: &[],
+            mount_ro: &[],
+            processes: &processes,
+            sysfs: Box::leak(Box::default()),
+        };
+        assert!(c.is_ancestor_of_denied(Path::new("/work/parent")));
+        assert!(c.is_ancestor_of_denied(Path::new("/work/parent/secretdir")));
+        assert!(!c.is_ancestor_of_denied(Path::new("/work/par")));
+        assert!(!c.is_ancestor_of_denied(Path::new("/work/parent/secretdir/s.txt")));
+        assert!(!c.is_ancestor_of_denied(Path::new("")));
+    }
+
+    #[test]
+    fn canon_proc_cwd_falls_back_to_host_to_virtual_when_untracked() {
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let mounts = vec![(PathBuf::from("/virtual_cwd"), cwd)];
+        let self_pid = std::process::id();
+        let processes = Arc::new(ProcessIndex::new());
+        let c = ChrootCtx {
+            root: Path::new("/nonexistent-rootfs"),
+            readable: &[],
+            writable: &[],
+            denied: &[],
+            mounts: &mounts,
+            mount_ro: &[],
+            processes: &processes,
+            sysfs: Box::leak(Box::default()),
+        };
+
+        let mapped = super::canon_proc_cwd(&format!("/proc/{}/cwd/parent", self_pid), &c);
+        assert_eq!(mapped, "/virtual_cwd/parent");
+    }
+
+    #[test]
+    fn pin_rename_target_in_chroot_handles_symlink_dotdot_and_symlink_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = std::fs::canonicalize(tmp.path()).unwrap();
+        let mnt_host = tempfile::tempdir().unwrap();
+        let mnt_real = std::fs::canonicalize(mnt_host.path()).unwrap();
+
+        std::fs::create_dir_all(rootfs.join("work/parent/secretdir")).unwrap();
+        std::fs::create_dir_all(rootfs.join("work/x")).unwrap();
+        std::fs::create_dir_all(rootfs.join("work/d")).unwrap();
+        std::fs::create_dir_all(mnt_real.join("sub")).unwrap();
+        symlink("../x", rootfs.join("work/d/l")).unwrap();
+        symlink("/work/parent", rootfs.join("work/d/link_to_parent")).unwrap();
+        symlink("/mnt_data/sub", rootfs.join("work/d/link_to_mnt")).unwrap();
+
+        let self_pid = std::process::id();
+        let processes = Arc::new(ProcessIndex::new());
+        let _ = processes.register(self_pid as i32);
+        processes.set_virtual_cwd(self_pid as i32, PathBuf::from("/work"));
+
+        let mounts = vec![(PathBuf::from("/mnt_data"), mnt_real.clone())];
+        let writable = vec![Grant::from("/work"), Grant::from("/mnt_data")];
+        let denied = vec![PathBuf::from("/work/parent/secretdir")];
+        let c = ChrootCtx {
+            root: &rootfs,
+            readable: &[Grant::from("/")],
+            writable: &writable,
+            denied: &denied,
+            mounts: &mounts,
+            mount_ro: &[],
+            processes: &processes,
+            sysfs: Box::leak(Box::default()),
+        };
+        use super::{check_chroot_rename_policy, pin_rename_target_in_chroot};
+        let mut notif: crate::sys::structs::SeccompNotif = unsafe { std::mem::zeroed() };
+        notif.pid = self_pid;
+
+        // 1. Symlink + `..` traversal resolves symlink first -> `/work/parent` -> BLOCKED.
+        let t_bypass =
+            pin_rename_target_in_chroot(&notif, libc::AT_FDCWD as i64, b"d/l/../parent", &c, None)
+                .unwrap();
+        assert_eq!(t_bypass.entry_vp, Path::new("/work/parent"));
+        assert_eq!(check_chroot_rename_policy(&t_bypass, &c), Err(libc::EACCES));
+
+        // 2. `/proc/self/cwd/parent` resolves to `/work/parent` even when kernel cwd != /work -> BLOCKED.
+        let t_magic = pin_rename_target_in_chroot(
+            &notif,
+            libc::AT_FDCWD as i64,
+            b"/proc/self/cwd/parent",
+            &c,
+            None,
+        )
+        .unwrap();
+        assert_eq!(t_magic.entry_vp, Path::new("/work/parent"));
+        assert_eq!(check_chroot_rename_policy(&t_magic, &c), Err(libc::EACCES));
+
+        // 3. Symlink pointing to ancestor directory moves only the link -> ALLOWED.
+        let t_sym = pin_rename_target_in_chroot(
+            &notif,
+            libc::AT_FDCWD as i64,
+            b"d/link_to_parent",
+            &c,
+            None,
+        )
+        .unwrap();
+        assert_eq!(t_sym.entry_vp, Path::new("/work/d/link_to_parent"));
+        assert!(check_chroot_rename_policy(&t_sym, &c).is_ok());
+
+        // 4. Symlink crossing into a mount point + `..` steps back to virtual root `/`, not host parent.
+        let t_mnt = pin_rename_target_in_chroot(
+            &notif,
+            libc::AT_FDCWD as i64,
+            b"d/link_to_mnt/../../work/ok",
+            &c,
+            None,
+        )
+        .unwrap();
+        assert_eq!(t_mnt.entry_vp, Path::new("/work/ok"));
+    }
+
+    #[cfg(feature = "cow")]
+    #[test]
+    fn pin_rename_target_in_chroot_cow_respects_whiteout_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(rootfs.join("work/deleted_dir/sub")).unwrap();
+        std::fs::write(rootfs.join("work/deleted_dir/sub/f.txt"), "x").unwrap();
+
+        let mut cow =
+            crate::cow::seccomp::SeccompCowBranch::create(&rootfs.join("work"), None, 0).unwrap();
+        cow.mark_deleted("deleted_dir");
+
+        let self_pid = std::process::id();
+        let processes = Arc::new(ProcessIndex::new());
+        let _ = processes.register(self_pid as i32);
+        processes.set_virtual_cwd(self_pid as i32, PathBuf::from("/work"));
+
+        let writable = vec![Grant::from("/work")];
+        let c = ChrootCtx {
+            root: &rootfs,
+            readable: &[Grant::from("/")],
+            writable: &writable,
+            denied: &[],
+            mounts: &[],
+            mount_ro: &[],
+            processes: &processes,
+            sysfs: Box::leak(Box::default()),
+        };
+        let mut notif: crate::sys::structs::SeccompNotif = unsafe { std::mem::zeroed() };
+        notif.pid = self_pid;
+
+        let res = super::pin_rename_target_in_chroot(
+            &notif,
+            libc::AT_FDCWD as i64,
+            b"/work/deleted_dir/sub/f.txt",
+            &c,
+            Some(&cow),
+        );
+        assert!(matches!(res, Err(libc::ENOENT)));
     }
 }

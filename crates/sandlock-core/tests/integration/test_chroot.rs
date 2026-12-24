@@ -2964,3 +2964,281 @@ async fn test_chroot_create_uses_the_callers_mode_and_umask() {
     }
     cleanup_rootfs(&rootfs);
 }
+
+#[tokio::test]
+async fn test_chroot_denied_ancestor_symlink_dotdot_and_proc_self_cwd() {
+    let rootfs = build_test_rootfs("denied-anc-dotdot");
+    let work = rootfs.join("work");
+    fs::create_dir_all(work.join("parent/secretdir")).unwrap();
+    fs::create_dir_all(work.join("x")).unwrap();
+    fs::create_dir_all(work.join("d")).unwrap();
+    fs::write(work.join("parent/secretdir/s.txt"), "TOP_SECRET").unwrap();
+    std::os::unix::fs::symlink("/work/x", work.join("d/l")).unwrap();
+
+    let mut policy = minimal_exec_policy(&rootfs)
+        .fs_read("/work")
+        .fs_write("/work")
+        .fs_deny("/work/parent/secretdir")
+        .cwd("/work")
+        .build()
+        .unwrap();
+
+    // 1. Direct rename of ancestor directory.
+    let r1 = policy
+        .clone()
+        .run(&["rootfs-helper", "mv", "/work/parent", "/work/moved1"])
+        .await
+        .unwrap();
+    assert!(!r1.success(), "chroot ancestor rename must be blocked");
+    assert!(work.join("parent").exists());
+    assert!(!work.join("moved1").exists());
+
+    // 2. Symlink + `..` traversal resolving to ancestor directory.
+    let r2 = policy
+        .clone()
+        .run(&["rootfs-helper", "mv", "/work/d/l/../parent", "/work/moved2"])
+        .await
+        .unwrap();
+    assert!(!r2.success(), "chroot d/l/../parent rename must be blocked");
+    assert!(work.join("parent").exists());
+    assert!(!work.join("moved2").exists());
+
+    // 3. `/proc/self/cwd/parent` before chdir (initial untracked cwd).
+    let r3 = policy
+        .clone()
+        .run(&[
+            "rootfs-helper",
+            "mv",
+            "/proc/self/cwd/parent",
+            "/work/moved3",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r3.success(),
+        "chroot /proc/self/cwd/parent must be blocked"
+    );
+    assert!(work.join("parent").exists());
+    assert!(!work.join("moved3").exists());
+
+    // 4. `/proc/self/cwd/parent` after runtime `chdir`.
+    let r4 = policy
+        .run(&[
+            "rootfs-helper",
+            "sh",
+            "-c",
+            "cd /work && mv /proc/self/cwd/parent /work/moved4",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r4.success(),
+        "chroot post-chdir /proc/self/cwd/parent must be blocked"
+    );
+    assert!(work.join("parent").exists());
+    assert!(!work.join("moved4").exists());
+    assert_eq!(
+        fs::read_to_string(work.join("parent/secretdir/s.txt")).unwrap(),
+        "TOP_SECRET"
+    );
+
+    cleanup_rootfs(&rootfs);
+}
+
+#[tokio::test]
+async fn test_chroot_symlink_to_denied_ancestor_allowed_and_exchange_blocked() {
+    let rootfs = build_test_rootfs("denied-anc-sym-exch");
+    let work = rootfs.join("work");
+    fs::create_dir_all(work.join("parent/secretdir")).unwrap();
+    fs::create_dir_all(work.join("d")).unwrap();
+    fs::create_dir_all(work.join("sib_a")).unwrap();
+    fs::create_dir_all(work.join("sib_b")).unwrap();
+    fs::write(work.join("parent/secretdir/s.txt"), "TOP_SECRET").unwrap();
+    fs::write(work.join("sib_a/tag.txt"), "from_a").unwrap();
+    fs::write(work.join("sib_b/tag.txt"), "from_b").unwrap();
+    std::os::unix::fs::symlink("/work/parent", work.join("d/link_to_parent")).unwrap();
+
+    let mut policy = minimal_exec_policy(&rootfs)
+        .fs_read("/work")
+        .fs_write("/work")
+        .fs_deny("/work/parent/secretdir")
+        .build()
+        .unwrap();
+
+    // 1. Renaming a symlink pointing to an ancestor directory is allowed.
+    let r_sym = policy
+        .clone()
+        .run(&[
+            "rootfs-helper",
+            "mv",
+            "/work/d/link_to_parent",
+            "/work/d/link_moved",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        r_sym.success(),
+        "renaming symlink to ancestor in chroot should succeed: {}",
+        r_sym.stderr_str().unwrap_or("")
+    );
+    assert!(!work.join("d/link_to_parent").exists());
+    assert!(work
+        .join("d/link_moved")
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_to_string(work.join("parent/secretdir/s.txt")).unwrap(),
+        "TOP_SECRET"
+    );
+
+    // 2. RENAME_EXCHANGE involving ancestor is blocked in both directions.
+    let r_fwd = policy
+        .clone()
+        .run(&[
+            "rootfs-helper",
+            "rename-exchange",
+            "/work/parent",
+            "/work/sib_a",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r_fwd.success(),
+        "chroot RENAME_EXCHANGE(ancestor, sibling) must fail"
+    );
+
+    let r_rev = policy
+        .clone()
+        .run(&[
+            "rootfs-helper",
+            "rename-exchange",
+            "/work/sib_a",
+            "/work/parent",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r_rev.success(),
+        "chroot RENAME_EXCHANGE(sibling, ancestor) must fail"
+    );
+
+    // 3. RENAME_EXCHANGE between benign siblings succeeds.
+    let r_sib = policy
+        .run(&[
+            "rootfs-helper",
+            "rename-exchange",
+            "/work/sib_a",
+            "/work/sib_b",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        r_sib.success(),
+        "chroot RENAME_EXCHANGE between siblings should succeed: {}",
+        r_sib.stderr_str().unwrap_or("")
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("sib_a/tag.txt")).unwrap(),
+        "from_b"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("sib_b/tag.txt")).unwrap(),
+        "from_a"
+    );
+
+    cleanup_rootfs(&rootfs);
+}
+
+#[tokio::test]
+#[cfg(feature = "cow")]
+async fn test_chroot_cow_denied_ancestor_symlink_and_exchange() {
+    let rootfs = build_test_rootfs("chroot-cow-anc");
+    let work = rootfs.join("work");
+    fs::create_dir_all(work.join("parent/secretdir")).unwrap();
+    fs::create_dir_all(work.join("x")).unwrap();
+    fs::create_dir_all(work.join("d")).unwrap();
+    fs::create_dir_all(work.join("sib_a")).unwrap();
+    fs::create_dir_all(work.join("sib_b")).unwrap();
+    fs::write(work.join("parent/secretdir/s.txt"), "TOP_SECRET").unwrap();
+    fs::write(work.join("sib_a/tag.txt"), "from_a").unwrap();
+    fs::write(work.join("sib_b/tag.txt"), "from_b").unwrap();
+    std::os::unix::fs::symlink("/work/x", work.join("d/lower_l")).unwrap();
+    std::os::unix::fs::symlink("/work/parent", work.join("d/link_to_parent")).unwrap();
+
+    let mut policy = minimal_exec_policy(&rootfs)
+        .fs_read("/etc")
+        .fs_write("/work")
+        .workdir(&work)
+        .fs_deny("/work/parent/secretdir")
+        .on_exit(BranchAction::Commit)
+        .build()
+        .unwrap();
+
+    let r_bypass = policy
+        .clone()
+        .run(&[
+            "rootfs-helper",
+            "mv",
+            "/work/d/lower_l/../parent",
+            "/work/moved",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r_bypass.success(),
+        "chroot + COW d/l/../parent must be blocked"
+    );
+
+    let r_exch = policy
+        .clone()
+        .run(&[
+            "rootfs-helper",
+            "rename-exchange",
+            "/work/parent",
+            "/work/sib_a",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r_exch.success(),
+        "chroot + COW RENAME_EXCHANGE(ancestor, sibling) must be blocked"
+    );
+
+    let r_ok = policy
+        .run(&[
+            "rootfs-helper",
+            "sh",
+            "-c",
+            "mv /work/d/link_to_parent /work/d/link_moved && rename-exchange /work/sib_a /work/sib_b",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        r_ok.success(),
+        "chroot + COW symlink move & benign RENAME_EXCHANGE should commit cleanly: {}",
+        r_ok.stderr_str().unwrap_or("")
+    );
+    assert!(!work.join("d/link_to_parent").exists());
+    assert!(work
+        .join("d/link_moved")
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_to_string(work.join("sib_a/tag.txt")).unwrap(),
+        "from_b"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("sib_b/tag.txt")).unwrap(),
+        "from_a"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("parent/secretdir/s.txt")).unwrap(),
+        "TOP_SECRET"
+    );
+
+    cleanup_rootfs(&rootfs);
+}

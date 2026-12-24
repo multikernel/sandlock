@@ -1159,7 +1159,6 @@ fn register_cow_handlers(table: &mut DispatchTable, ctx: &Arc<SupervisorCtx>) {
         libc::SYS_unlinkat,
         libc::SYS_mkdirat,
         libc::SYS_mknodat,
-        libc::SYS_renameat2,
         libc::SYS_symlinkat,
         libc::SYS_linkat,
         libc::SYS_fchmodat,
@@ -1173,8 +1172,6 @@ fn register_cow_handlers(table: &mut DispatchTable, ctx: &Arc<SupervisorCtx>) {
             arch::sys_rmdir(),
             arch::sys_mkdir(),
             arch::sys_mknod(),
-            arch::sys_rename(),
-            arch::sys_renameat(),
             arch::sys_symlink(),
             arch::sys_link(),
             arch::sys_chmod(),
@@ -1186,6 +1183,39 @@ fn register_cow_handlers(table: &mut DispatchTable, ctx: &Arc<SupervisorCtx>) {
     );
     for nr in write_nrs {
         table.register(nr, cow_call!(crate::cow::dispatch::handle_cow_write));
+    }
+
+    for nr in [
+        Some(libc::SYS_renameat2),
+        arch::sys_rename(),
+        arch::sys_renameat(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let cow_state = Arc::clone(&ctx.cow);
+        let processes_state = Arc::clone(&ctx.processes);
+        let policy = Arc::clone(&ctx.policy);
+        let policy_fn = Arc::clone(&ctx.policy_fn);
+        table.register(nr, move |cx: &HandlerCtx| {
+            let notif = cx.notif;
+            let cow_state = Arc::clone(&cow_state);
+            let processes_state = Arc::clone(&processes_state);
+            let policy = Arc::clone(&policy);
+            let policy_fn = Arc::clone(&policy_fn);
+            let notif_fd = cx.notif_fd;
+            async move {
+                crate::cow::dispatch::handle_cow_rename(
+                    &notif,
+                    &cow_state,
+                    &processes_state,
+                    &policy,
+                    &policy_fn,
+                    notif_fd,
+                )
+                .await
+            }
+        });
     }
 
     table.register(

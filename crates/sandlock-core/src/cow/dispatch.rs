@@ -24,7 +24,9 @@
 //! provided by Landlock (or by the chroot dispatcher, when chroot mode
 //! is active and runs before COW).
 
-use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
+use std::ffi::{CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,9 +41,14 @@ use crate::cow::seccomp::{
 use crate::dirents::{stat_dirent, Cursor};
 use crate::error::BranchError;
 use crate::seccomp::notif::{
-    decode_open_args, id_valid, read_child_mem, write_child_mem, write_child_mem_force, NotifAction,
+    decode_open_args, decode_rename_args, deny_rename_path_and_grant, id_valid, pin_parent_dir,
+    read_child_cstr_bytes, read_child_mem, rewrite_own_magic_prefix, tgid_of,
+    validate_rename_flags, write_child_mem, write_child_mem_force, MagicBase, NotifAction,
+    NotifPolicy,
 };
-use crate::seccomp::state::{CowState, PerProcessState, ProcessIndex};
+use crate::seccomp::state::{
+    file_id_at_nofollow, CowState, FileId, PerProcessState, PolicyFnState, ProcessIndex,
+};
 use crate::sys::fs::CreateMode;
 use crate::sys::structs::SeccompNotif;
 
@@ -198,9 +205,7 @@ pub(crate) async fn merged_deny_targets(
     } else if nr == libc::SYS_linkat {
         let follow = (a[4] as i32) & libc::AT_SYMLINK_FOLLOW != 0;
         vec![(a[0] as i64, a[1], follow), (a[2] as i64, a[3], false)]
-    } else if nr == libc::SYS_renameat2 || Some(nr) == arch::sys_renameat() {
-        vec![(a[0] as i64, a[1], false), (a[2] as i64, a[3], false)]
-    } else if Some(nr) == arch::sys_link() || Some(nr) == arch::sys_rename() {
+    } else if Some(nr) == arch::sys_link() {
         vec![(cwd, a[0], false), (cwd, a[1], false)]
     } else if Some(nr) == arch::sys_unlink() || Some(nr) == arch::sys_rmdir() {
         vec![(cwd, a[0], false)]
@@ -320,15 +325,30 @@ pub(crate) fn after_copy_up(
     refuse: impl Fn(BranchError) -> NotifAction + Send + 'static,
     apply: impl FnOnce(&mut SeccompCowBranch) -> NotifAction + Send + 'static,
 ) -> NotifAction {
-    let plans = match &need {
-        CopyUp::Nothing => return apply(cow),
-        CopyUp::Entry(rel) => match cow.prepare_copies(std::slice::from_ref(rel)) {
+    fn sync_entry_rels(need: &CopyUp, out: &mut Vec<String>) -> bool {
+        match need {
+            CopyUp::Nothing => true,
+            CopyUp::Entry(rel) => {
+                out.push(rel.clone());
+                true
+            }
+            CopyUp::Tree(_) => false,
+            CopyUp::Pair(a, b) => sync_entry_rels(a, out) && sync_entry_rels(b, out),
+        }
+    }
+    let mut sync_rels = Vec::new();
+    let plans = if sync_entry_rels(&need, &mut sync_rels) {
+        if sync_rels.is_empty() {
+            return apply(cow);
+        }
+        match cow.prepare_copies(&sync_rels) {
             Ok(plans) if plans.is_empty() => return apply(cow),
             Ok(plans) => plans,
             Err(e) => return refuse(e),
-        },
-        // Walking the lower tree is I/O too.
-        CopyUp::Tree(_) => Vec::new(),
+        }
+    } else {
+        // Walking a lower tree is I/O too, so handle it off the loop.
+        Vec::new()
     };
     copy_up_off_loop(
         cow_state,
@@ -353,13 +373,9 @@ pub(crate) fn copy_up_off_loop(
 ) -> NotifAction {
     let cow_state = Arc::clone(cow_state);
     NotifAction::native(move || {
-        let rels = match need {
-            CopyUp::Nothing => Vec::new(),
-            CopyUp::Entry(rel) => vec![rel],
-            CopyUp::Tree(root) => match SeccompCowBranch::lower_tree(&layers.workdir, &root) {
-                Ok(tree) => tree,
-                Err(errno) => return NotifAction::Errno(errno),
-            },
+        let rels = match SeccompCowBranch::collect_copy_up_rels(&layers.workdir, need) {
+            Ok(tree) => tree,
+            Err(errno) => return NotifAction::Errno(errno),
         };
         loop {
             if let Err(errno) = run_copies(&cow_state, &layers, plans) {
@@ -628,10 +644,6 @@ enum CowWriteOp {
         mode: CreateMode,
         dev: u64,
     },
-    Rename {
-        old_path: String,
-        new_path: String,
-    },
     Symlink {
         target: String,
         linkpath: String,
@@ -667,7 +679,7 @@ impl CowWriteOp {
             | CowWriteOp::Truncate { path, .. } => {
                 *path = map_cow_upper_path(cow, path);
             }
-            CowWriteOp::Rename { old_path, new_path } | CowWriteOp::Link { old_path, new_path } => {
+            CowWriteOp::Link { old_path, new_path } => {
                 *old_path = map_cow_upper_path(cow, old_path);
                 *new_path = map_cow_upper_path(cow, new_path);
             }
@@ -732,11 +744,6 @@ fn parse_cow_write(
             dev: notif.data.args[3],
         });
     }
-    if nr == libc::SYS_renameat2 || Some(nr) == arch::sys_renameat() {
-        let old_path = read_resolved(notif, 1, Some(0), notif_fd, virtual_cwd)?;
-        let new_path = read_resolved(notif, 3, Some(2), notif_fd, virtual_cwd)?;
-        return Some(CowWriteOp::Rename { old_path, new_path });
-    }
     if nr == libc::SYS_symlinkat {
         // symlinkat(target, newdirfd, linkpath): target is raw, linkpath is resolved
         let target = read_path(notif, notif.data.args[0], notif_fd)?;
@@ -795,11 +802,6 @@ fn parse_cow_write(
             mode: CreateMode::for_task(notif.pid, notif.data.args[1] as u32),
             dev: notif.data.args[2],
         });
-    }
-    if Some(nr) == arch::sys_rename() {
-        let old_path = read_resolved(notif, 0, None, notif_fd, virtual_cwd)?;
-        let new_path = read_resolved(notif, 1, None, notif_fd, virtual_cwd)?;
-        return Some(CowWriteOp::Rename { old_path, new_path });
     }
     if Some(nr) == arch::sys_symlink() {
         let target = read_path(notif, notif.data.args[0], notif_fd)?;
@@ -868,7 +870,6 @@ impl CowWriteOp {
             CowWriteOp::Chmod { path, .. }
             | CowWriteOp::Chown { path, .. }
             | CowWriteOp::Truncate { path, .. } => entry(path).map(CopyUp::Entry),
-            CowWriteOp::Rename { old_path, .. } => entry(old_path).map(|r| cow.rename_copy_up(r)),
             CowWriteOp::Link { old_path, new_path } if cow.matches(new_path) => {
                 entry(old_path).map(|r| cow.link_copy_up(r))
             }
@@ -925,16 +926,8 @@ pub(crate) async fn handle_cow_write(
             }
         }
     }
-    if let CowWriteOp::Rename { old_path, new_path } = &op {
-        // Refused before the copy, so a refused rename stages nothing.
-        if cow.matches(old_path) {
-            if let Err(errno) = cow.check_rename(old_path, new_path) {
-                return NotifAction::Errno(errno);
-            }
-        }
-    }
     let need = op.copy_up(cow);
-    let names_entry = matches!(op, CowWriteOp::Rename { .. } | CowWriteOp::Link { .. });
+    let names_entry = matches!(op, CowWriteOp::Link { .. });
     after_copy_up(
         cow_state,
         Caller::of(notif, notif_fd),
@@ -969,15 +962,6 @@ fn apply_write(cow: &mut SeccompCowBranch, op: &CowWriteOp) -> NotifAction {
                 return NotifAction::Continue;
             }
             cow_result(cow.handle_mknod(path, mode, dev))
-        }
-        CowWriteOp::Rename {
-            ref old_path,
-            ref new_path,
-        } => {
-            if !cow.matches(old_path) {
-                return NotifAction::Continue;
-            }
-            unlink_result(cow.handle_rename(old_path, new_path))
         }
         CowWriteOp::Symlink {
             ref target,
@@ -1034,6 +1018,307 @@ fn apply_write(cow: &mut SeccompCowBranch, op: &CowWriteOp) -> NotifAction {
             cow_result(cow.handle_truncate(path, length))
         }
     }
+}
+
+struct ResolvedCowRenameSide {
+    in_cow: bool,
+    parent_resolved: PathBuf,
+    entry_resolved: PathBuf,
+    trailing_slash: bool,
+    nofollow_id: Option<FileId>,
+}
+
+fn trim_trailing_slashes_path(p: PathBuf) -> PathBuf {
+    let bytes = p.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == bytes.len() {
+        p
+    } else {
+        PathBuf::from(OsStr::from_bytes(&bytes[..end]))
+    }
+}
+
+fn map_cow_upper_unnorm(cow: &SeccompCowBranch, path: &Path) -> PathBuf {
+    if let Ok(rel) = path.strip_prefix(cow.upper_dir()) {
+        if rel.as_os_str().is_empty() {
+            cow.workdir().to_path_buf()
+        } else {
+            cow.workdir().join(rel)
+        }
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn cow_base_dir_unnorm(
+    notif: &SeccompNotif,
+    dirfd: i64,
+    virtual_cwd: Option<&str>,
+    cow: &SeccompCowBranch,
+) -> Result<PathBuf, i32> {
+    let dirfd32 = dirfd as i32;
+    if dirfd32 == libc::AT_FDCWD {
+        if let Some(cwd) = virtual_cwd {
+            return Ok(map_cow_upper_unnorm(cow, Path::new(cwd)));
+        }
+        return std::fs::read_link(format!("/proc/{}/cwd", notif.pid))
+            .map(|p| map_cow_upper_unnorm(cow, &p))
+            .map_err(|_| libc::ENOENT);
+    }
+    std::fs::read_link(format!("/proc/{}/fd/{}", notif.pid, dirfd32))
+        .map(|p| map_cow_upper_unnorm(cow, &p))
+        .map_err(|_| libc::EBADF)
+}
+
+fn join_bytes_unnorm(base: &Path, rel: &[u8]) -> PathBuf {
+    if rel.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(OsStr::from_bytes(rel))
+    }
+}
+
+fn resolve_cow_rename_side(
+    notif: &SeccompNotif,
+    dirfd: i64,
+    raw: &[u8],
+    cow: &SeccompCowBranch,
+    processes: &Arc<ProcessIndex>,
+    pfs: &PolicyFnState,
+    virtual_cwd: Option<&str>,
+) -> Result<ResolvedCowRenameSide, i32> {
+    if raw.is_empty() {
+        return Err(libc::ENOENT);
+    }
+    let Some((parent_bytes, leaf_bytes, leaf_trimmed_bytes)) =
+        crate::sys::fs::split_parent_and_leaf_bytes(raw)
+    else {
+        if pfs.is_path_denied("/") || pfs.is_ancestor_of_denied("/") {
+            return Err(libc::EACCES);
+        }
+        return Err(libc::EBUSY);
+    };
+
+    let tid = notif.pid;
+    let tgid = processes
+        .tgid_of(tid as i32)
+        .map(|t| t as u32)
+        .unwrap_or_else(|| tgid_of(tid).unwrap_or(tid));
+
+    let parent_joined: PathBuf = match parent_bytes {
+        None => cow_base_dir_unnorm(notif, dirfd, virtual_cwd, cow)?,
+        Some(pb) if pb.starts_with(b"/") => {
+            if let Some((base, tail)) = rewrite_own_magic_prefix(pb, tid, tgid) {
+                let base_dir = match base {
+                    MagicBase::ChildCwd => {
+                        cow_base_dir_unnorm(notif, libc::AT_FDCWD as i64, virtual_cwd, cow)?
+                    }
+                    MagicBase::HostRoot => PathBuf::from("/"),
+                    MagicBase::ChildFd(n) => {
+                        let p = std::fs::read_link(format!("/proc/{}/fd/{}", tid, n))
+                            .map_err(|_| libc::ENOENT)?;
+                        map_cow_upper_unnorm(cow, &p)
+                    }
+                };
+                join_bytes_unnorm(&base_dir, &tail)
+            } else {
+                map_cow_upper_unnorm(cow, Path::new(OsStr::from_bytes(pb)))
+            }
+        }
+        Some(pb) => {
+            let base = cow_base_dir_unnorm(notif, dirfd, virtual_cwd, cow)?;
+            join_bytes_unnorm(&base, pb)
+        }
+    };
+
+    let parent_joined_str = parent_joined.to_string_lossy();
+    let walked_in_cow = if cow.safe_rel(&parent_joined_str).is_some() {
+        cow.walk(&parent_joined_str, true)
+    } else {
+        None
+    };
+
+    let (parent_resolved, host_parent_fd): (PathBuf, Option<OwnedFd>) = match walked_in_cow {
+        Some(walk) => match walk.result {
+            Ok(Some(libc::S_IFDIR)) => (trim_trailing_slashes_path(PathBuf::from(walk.path)), None),
+            Ok(Some(_)) => return Err(libc::ENOTDIR),
+            Ok(None) => return Err(libc::ENOENT),
+            Err(e) => return Err(e),
+        },
+        None => {
+            let (pfd, parent_real) = pin_parent_dir(notif, dirfd, parent_bytes, processes)?;
+            let parent_real_str = parent_real.to_string_lossy();
+            if cow.safe_rel(&parent_real_str).is_some() {
+                if let Some(walk) = cow.walk(&parent_real_str, true) {
+                    match walk.result {
+                        Ok(Some(libc::S_IFDIR)) => {
+                            (trim_trailing_slashes_path(PathBuf::from(walk.path)), None)
+                        }
+                        Ok(Some(_)) => return Err(libc::ENOTDIR),
+                        Ok(None) => return Err(libc::ENOENT),
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    (parent_real, Some(pfd))
+                }
+            } else {
+                (parent_real, Some(pfd))
+            }
+        }
+    };
+
+    if leaf_trimmed_bytes == b"." || leaf_trimmed_bytes == b".." {
+        let p_str = parent_resolved.to_string_lossy();
+        if pfs.is_path_denied(&p_str) || pfs.is_ancestor_of_denied(&p_str) {
+            return Err(libc::EACCES);
+        }
+        return Err(libc::EBUSY);
+    }
+
+    let leaf_os = OsStr::from_bytes(leaf_trimmed_bytes).to_os_string();
+    let entry_resolved = parent_resolved.join(&leaf_os);
+    let entry_str = entry_resolved.to_string_lossy();
+    let rel = cow.safe_rel(&entry_str);
+    let in_cow = cow.matches(&entry_str) && rel.is_some();
+    let nofollow_id = if in_cow {
+        rel.as_deref().and_then(|r| cow.entry_file_id_nofollow(r))
+    } else if let Some(ref pfd) = host_parent_fd {
+        CString::new(leaf_trimmed_bytes)
+            .ok()
+            .and_then(|c| file_id_at_nofollow(pfd.as_raw_fd(), &c))
+    } else {
+        None
+    };
+
+    Ok(ResolvedCowRenameSide {
+        in_cow,
+        parent_resolved,
+        entry_resolved,
+        trailing_slash: leaf_bytes.len() > leaf_trimmed_bytes.len(),
+        nofollow_id,
+    })
+}
+
+/// Handle `rename` / `renameat` / `renameat2` in COW mode with symlink-aware
+/// parent resolution, `RENAME_EXCHANGE` / `RENAME_NOREPLACE`, deny + ancestor
+/// checks, and `fs_writable` grant enforcement.
+pub(crate) async fn handle_cow_rename(
+    notif: &SeccompNotif,
+    cow_state: &Arc<Mutex<CowState>>,
+    processes: &Arc<ProcessIndex>,
+    policy: &NotifPolicy,
+    policy_fn: &Arc<Mutex<PolicyFnState>>,
+    notif_fd: RawFd,
+) -> NotifAction {
+    let Some(args) = decode_rename_args(notif) else {
+        return NotifAction::Continue;
+    };
+    if let Err(errno) = validate_rename_flags(args.flags) {
+        return NotifAction::Errno(errno);
+    }
+    let old_raw = match read_child_cstr_bytes(
+        notif_fd,
+        notif.id,
+        notif.pid,
+        args.oldpath_ptr,
+        libc::PATH_MAX as usize,
+    ) {
+        Ok(b) => b,
+        Err(e) => return NotifAction::Errno(e),
+    };
+    let new_raw = match read_child_cstr_bytes(
+        notif_fd,
+        notif.id,
+        notif.pid,
+        args.newpath_ptr,
+        libc::PATH_MAX as usize,
+    ) {
+        Ok(b) => b,
+        Err(e) => return NotifAction::Errno(e),
+    };
+
+    let virtual_cwd = current_virtual_cwd(processes, notif.pid).await;
+    let mut st = cow_state.lock().await;
+    let Some(cow) = st.branch.as_mut() else {
+        return NotifAction::Continue;
+    };
+
+    let (old, new) = {
+        let pfs = policy_fn.lock().await;
+        let old = match resolve_cow_rename_side(
+            notif,
+            args.olddirfd,
+            &old_raw,
+            cow,
+            processes,
+            &pfs,
+            virtual_cwd.as_deref(),
+        ) {
+            Ok(s) => s,
+            Err(e) => return NotifAction::Errno(e),
+        };
+        let new = match resolve_cow_rename_side(
+            notif,
+            args.newdirfd,
+            &new_raw,
+            cow,
+            processes,
+            &pfs,
+            virtual_cwd.as_deref(),
+        ) {
+            Ok(s) => s,
+            Err(e) => return NotifAction::Errno(e),
+        };
+        if !old.in_cow && !new.in_cow {
+            return NotifAction::Continue;
+        }
+        for side in [&old, &new] {
+            if let Some(errno) = deny_rename_path_and_grant(
+                &side.parent_resolved,
+                &side.entry_resolved,
+                side.nofollow_id.as_ref(),
+                policy,
+                &pfs,
+                processes,
+                notif.pid,
+            ) {
+                return NotifAction::Errno(errno);
+            }
+        }
+        (old, new)
+    };
+
+    if old.in_cow != new.in_cow {
+        return NotifAction::Errno(libc::EXDEV);
+    }
+
+    let old_str = old.entry_resolved.to_string_lossy().into_owned();
+    let new_str = new.entry_resolved.to_string_lossy().into_owned();
+    let flags = args.flags;
+    let old_ts = old.trailing_slash;
+    let new_ts = new.trailing_slash;
+    if let Err(errno) = cow.check_rename_flags(&old_str, &new_str, flags, old_ts, new_ts) {
+        return NotifAction::Errno(errno);
+    }
+    let need = match cow.safe_rel(&old_str) {
+        Some(old_rel) => cow.rename_copy_up_flags(old_rel, cow.safe_rel(&new_str), flags),
+        None => CopyUp::Nothing,
+    };
+    after_copy_up(
+        cow_state,
+        Caller::of(notif, notif_fd),
+        cow,
+        need,
+        |e| NotifAction::Errno(branch_errno(e)),
+        move |cow| match cow.handle_rename_flags(&old_str, &new_str, flags, old_ts, new_ts) {
+            Ok(true) => NotifAction::ReturnValue(0),
+            Err(errno) => NotifAction::Errno(errno),
+            Ok(false) => NotifAction::Errno(libc::EXDEV),
+        },
+    )
 }
 
 // ============================================================
