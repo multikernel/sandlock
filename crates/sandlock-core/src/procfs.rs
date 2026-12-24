@@ -278,17 +278,25 @@ pub(crate) fn filter_proc_stat(real: &str, num_cpus: Option<u32>, time_offset: i
     out.into_bytes()
 }
 
+/// CPU id from a per-CPU `/proc/stat` line (`cpu0`, `cpu12`, ...).
+///
+/// The aggregate line is `cpu  <user> ...`: the first counter is user time,
+/// not an id. Treating that counter as an id keeps the aggregate among the
+/// per-CPU lines whenever user time is still below `num_cpus`.
+fn per_cpu_stat_id(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix("cpu")?;
+    if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    rest.split_whitespace().next()?.parse().ok()
+}
+
 /// Only the first `num_cpus` per-CPU lines. The aggregate `cpu` line is
 /// summed from those, so usage ratios computed from it agree with them.
 fn limit_proc_stat_cpus(real: &str, num_cpus: u32) -> String {
     let kept: Vec<&str> = real
         .lines()
-        .filter(|line| {
-            line.strip_prefix("cpu")
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(|id| id.parse::<u32>().ok())
-                .is_some_and(|id| id < num_cpus)
-        })
+        .filter(|line| per_cpu_stat_id(line).is_some_and(|id| id < num_cpus))
         .collect();
     let mut total: Vec<u64> = Vec::new();
     for line in &kept {
@@ -1495,6 +1503,26 @@ pub(crate) async fn handle_getdents(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_stat_cpu_limit_ignores_aggregate_user_time() {
+        // The aggregate line is "cpu  <user> ...". The first counter is user
+        // time, not a CPU id. When that value is still below num_cpus, treating
+        // it as an id keeps the aggregate among the per-CPU lines, doubles the
+        // summed totals, and prints the original aggregate a second time.
+        let real = "\
+cpu  1 2 3 4 5 6 7 8 9 10
+cpu0 1 0 1 2 0 0 0 0 0 0
+cpu1 0 2 2 2 5 6 7 8 9 10
+cpu2 9 9 9 9 9 9 9 9 9 9
+intr 11
+ctxt 12
+";
+        assert_eq!(
+            String::from_utf8(filter_proc_stat(real, Some(2), 0)).unwrap(),
+            "cpu  1 2 3 4 5 6 7 8 9 10\ncpu0 1 0 1 2 0 0 0 0 0 0\ncpu1 0 2 2 2 5 6 7 8 9 10\nintr 11\nctxt 12\n"
+        );
+    }
 
     #[test]
     fn test_is_sensitive_proc() {
