@@ -17,6 +17,11 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
+/// Socket ids at or above this value are synthetic holders used when the
+/// caller has no kernel socket, such as unit tests. They are not dropped by
+/// scanning `/proc` for live socket inodes.
+const SYNTHETIC_SOCKET: u64 = 1 << 63;
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -43,12 +48,22 @@ impl PortMappings {
     }
 }
 
+/// Ports held by one bound socket.
+#[derive(Clone, Copy, Debug)]
+struct Holder {
+    virtual_port: u16,
+    real_port: u16,
+}
+
 #[derive(Default)]
 struct ProtocolPorts {
     virtual_to_real: HashMap<u16, u16>,
     real_to_virtual: HashMap<u16, u16>,
     /// Ports actually bound on the host by this sandbox.
     bound_ports: HashSet<u16>,
+    /// Which socket currently holds which ports.
+    holders: HashMap<u64, Holder>,
+    next_synthetic: u64,
 }
 
 impl ProtocolPorts {
@@ -59,6 +74,74 @@ impl ProtocolPorts {
             .map(|&p| (self.real_to_virtual.get(&p).copied().unwrap_or(p), p))
             .chain(self.virtual_to_real.iter().map(|(&v, &r)| (v, r)))
             .collect()
+    }
+
+    fn synthetic_socket(&mut self) -> u64 {
+        let id = SYNTHETIC_SOCKET | self.next_synthetic;
+        self.next_synthetic = self.next_synthetic.saturating_add(1);
+        id
+    }
+
+    fn record(&mut self, socket: u64, virtual_port: u16, real_port: u16) {
+        self.holders.insert(
+            socket,
+            Holder {
+                virtual_port,
+                real_port,
+            },
+        );
+        self.rebuild();
+        if virtual_port != real_port {
+            self.virtual_to_real.insert(virtual_port, real_port);
+        }
+    }
+
+    #[cfg(test)]
+    fn release(&mut self, socket: u64) {
+        if self.holders.remove(&socket).is_some() {
+            self.rebuild();
+        }
+    }
+
+    fn drop_closed(&mut self, live: &HashSet<u64>) {
+        let before = self.holders.len();
+        self.holders
+            .retain(|socket, _| *socket >= SYNTHETIC_SOCKET || live.contains(socket));
+        if self.holders.len() != before {
+            self.rebuild();
+        }
+    }
+
+    /// Rebuild the port tables from the sockets that still hold a bind.
+    /// A reverse mapping stays as long as any live socket still owns that
+    /// real port, so a second bind of the same virtual port cannot hide
+    /// the first socket's real port.
+    fn rebuild(&mut self) {
+        self.bound_ports.clear();
+        self.real_to_virtual.clear();
+        let mut remapped = HashMap::new();
+        for holder in self.holders.values() {
+            self.bound_ports.insert(holder.real_port);
+            if holder.virtual_port != holder.real_port {
+                self.real_to_virtual
+                    .insert(holder.real_port, holder.virtual_port);
+                remapped
+                    .entry(holder.virtual_port)
+                    .or_insert(holder.real_port);
+            }
+        }
+        self.virtual_to_real.retain(|virtual_port, real_port| {
+            self.holders.values().any(|holder| {
+                holder.virtual_port == *virtual_port
+                    && holder.real_port == *real_port
+                    && holder.virtual_port != holder.real_port
+            })
+        });
+        for (virtual_port, real_port) in remapped {
+            self.virtual_to_real
+                .entry(virtual_port)
+                .or_insert(real_port);
+        }
     }
 }
 
@@ -86,18 +169,55 @@ impl PortMap {
         }
     }
 
-    /// Record a port binding. If the port was remapped, records both directions.
-    pub fn record_bind(&mut self, protocol: Protocol, virtual_port: u16, real_port: u16) {
-        let ports = match protocol {
-            Protocol::Tcp => &mut self.tcp,
-            Protocol::Udp => &mut self.udp,
-            Protocol::Icmp => return,
-        };
-        ports.bound_ports.insert(real_port);
-        if virtual_port != real_port {
-            ports.virtual_to_real.insert(virtual_port, real_port);
-            ports.real_to_virtual.insert(real_port, virtual_port);
+    fn ports_mut(&mut self, protocol: Protocol) -> Option<&mut ProtocolPorts> {
+        match protocol {
+            Protocol::Tcp => Some(&mut self.tcp),
+            Protocol::Udp => Some(&mut self.udp),
+            Protocol::Icmp => None,
         }
+    }
+
+    /// Record a port binding. If the port was remapped, records both directions.
+    ///
+    /// The bind is stored against a synthetic socket id, so a later bind of
+    /// the same virtual port does not drop this mapping. Production binds
+    /// should call [`Self::record_bind_socket`] with the socket inode.
+    pub fn record_bind(&mut self, protocol: Protocol, virtual_port: u16, real_port: u16) {
+        let socket = {
+            let Some(ports) = self.ports_mut(protocol) else {
+                return;
+            };
+            ports.synthetic_socket()
+        };
+        self.record_bind_socket(protocol, virtual_port, real_port, socket);
+    }
+
+    /// Record a bind owned by `socket`. Replacing that socket's previous
+    /// ports drops a mapping only when no other live socket still holds it.
+    pub fn record_bind_socket(
+        &mut self,
+        protocol: Protocol,
+        virtual_port: u16,
+        real_port: u16,
+        socket: u64,
+    ) {
+        let Some(ports) = self.ports_mut(protocol) else {
+            return;
+        };
+        ports.record(socket, virtual_port, real_port);
+        self.notify_bind();
+    }
+
+    /// Drop every mapping whose socket is no longer open.
+    pub fn drop_closed_sockets(&mut self) {
+        let Some(live) = live_socket_inodes() else {
+            return;
+        };
+        self.tcp.drop_closed(&live);
+        self.udp.drop_closed(&live);
+    }
+
+    fn notify_bind(&self) {
         if let Some(ref cb) = self.on_bind {
             cb(&PortMappings {
                 tcp: self.tcp.all_bound(),
@@ -147,6 +267,57 @@ impl PortMap {
     pub fn is_empty(&self) -> bool {
         self.tcp.bound_ports.is_empty() && self.udp.bound_ports.is_empty()
     }
+
+    #[cfg(test)]
+    fn release_socket(&mut self, protocol: Protocol, socket: u64) {
+        if let Some(ports) = self.ports_mut(protocol) {
+            ports.release(socket);
+        }
+        self.notify_bind();
+    }
+}
+
+/// Inode of the socket behind `fd`, used as the owner of a port bind.
+fn socket_inode(fd: RawFd) -> Option<u64> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    Some(st.st_ino)
+}
+
+/// Socket inodes currently open on the host. `None` means `/proc` could not
+/// be read, so callers should leave existing holders alone.
+fn live_socket_inodes() -> Option<HashSet<u64>> {
+    let procs = std::fs::read_dir("/proc").ok()?;
+    let mut live = HashSet::new();
+    for proc in procs.flatten() {
+        let name = proc.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(proc.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Some(inode) = target
+                .to_str()
+                .and_then(|s| s.strip_prefix("socket:["))
+                .and_then(|s| s.strip_suffix(']'))
+                .and_then(|s| s.parse().ok())
+            else {
+                continue;
+            };
+            live.insert(inode);
+        }
+    }
+    Some(live)
 }
 
 // ============================================================
@@ -165,9 +336,9 @@ impl PortMap {
 ///      both the first-time host conflict and the stale-cache case where
 ///      our previously-allocated real port was reclaimed by another
 ///      process after the prior socket was closed.
-///   3. `record_bind` runs only after the bind succeeds, and only when
-///      the mapping actually changed — failed binds leave no stale
-///      forward-map entry.
+///   3. The successful bind is recorded against this socket. A later bind
+///      of the same virtual port keeps the earlier socket's reverse
+///      mapping until that socket is closed.
 ///
 /// bind(sockfd, addr, addrlen): args[0]=fd, args[1]=addr_ptr, args[2]=addrlen
 pub(crate) async fn handle_bind(
@@ -257,8 +428,10 @@ pub(crate) async fn handle_bind(
     // virtual port itself. The cached real port keeps repeat binds of
     // the same virtual port consistent across the sandbox; the virtual
     // port itself is the natural identity-bind target.
+    let socket = socket_inode(dup_fd.as_raw_fd());
     let cached_real = {
-        let ns = network.lock().await;
+        let mut ns = network.lock().await;
+        ns.port_map.drop_closed_sockets();
         ns.port_map.get_real(protocol, virtual_port)
     };
     let attempt_port = cached_real.unwrap_or(virtual_port);
@@ -272,14 +445,18 @@ pub(crate) async fn handle_bind(
         )
     };
     if ret == 0 {
-        // The cached mapping (if any) is already correct. Record only
-        // when this is a first-time identity bind.
-        if cached_real.is_none() {
-            network
-                .lock()
-                .await
+        // Record this socket even when the cached mapping is unchanged.
+        // A second bind of the same virtual port can share the real port,
+        // and the reverse mapping must stay until every holder is gone.
+        let mut ns = network.lock().await;
+        match socket {
+            Some(socket) => {
+                ns.port_map
+                    .record_bind_socket(protocol, virtual_port, attempt_port, socket)
+            }
+            None => ns
                 .port_map
-                .record_bind(protocol, virtual_port, virtual_port);
+                .record_bind(protocol, virtual_port, attempt_port),
         }
         return NotifAction::ReturnValue(0);
     }
@@ -309,11 +486,13 @@ pub(crate) async fn handle_bind(
         Some(p) => p,
         None => return NotifAction::Errno(libc::EIO),
     };
-    network
-        .lock()
-        .await
-        .port_map
-        .record_bind(protocol, virtual_port, real_port);
+    let mut ns = network.lock().await;
+    match socket {
+        Some(socket) => ns
+            .port_map
+            .record_bind_socket(protocol, virtual_port, real_port, socket),
+        None => ns.port_map.record_bind(protocol, virtual_port, real_port),
+    }
     NotifAction::ReturnValue(0)
 }
 
@@ -416,7 +595,8 @@ pub(crate) async fn handle_getsockname(
         parse_port_from_sockaddr(&bytes),
         crate::network::query_socket_protocol(dup_fd.as_raw_fd()),
     ) {
-        let ns = network.lock().await;
+        let mut ns = network.lock().await;
+        ns.port_map.drop_closed_sockets();
         if let Some(virtual_port) = ns.port_map.get_virtual(protocol, real_port) {
             set_port_in_sockaddr(&mut bytes, virtual_port);
         }
@@ -498,5 +678,31 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.tcp, HashMap::from([(8080, 8080)]));
         assert_eq!(seen.udp, HashMap::from([(53, 40001)]));
+    }
+
+    #[test]
+    fn test_rebind_keeps_mapping_while_first_socket_is_open() {
+        let mut pm = PortMap::new();
+        pm.record_bind_socket(Protocol::Tcp, 8080, 40001, 11);
+        pm.record_bind_socket(Protocol::Tcp, 8080, 40002, 12);
+        assert_eq!(pm.get_real(Protocol::Tcp, 8080), Some(40002));
+        assert_eq!(pm.get_virtual(Protocol::Tcp, 40001), Some(8080));
+        assert_eq!(pm.get_virtual(Protocol::Tcp, 40002), Some(8080));
+    }
+
+    #[test]
+    fn test_rebind_clears_mapping_after_socket_is_released() {
+        let mut pm = PortMap::new();
+        pm.record_bind_socket(Protocol::Tcp, 8080, 40001, 11);
+        pm.release_socket(Protocol::Tcp, 11);
+        pm.record_bind_socket(Protocol::Tcp, 8080, 40002, 12);
+        assert_eq!(pm.get_real(Protocol::Tcp, 8080), Some(40002));
+        assert_eq!(pm.get_virtual(Protocol::Tcp, 40002), Some(8080));
+        assert_eq!(pm.get_virtual(Protocol::Tcp, 40001), None);
+
+        pm.release_socket(Protocol::Tcp, 12);
+        pm.record_bind_socket(Protocol::Tcp, 8080, 8080, 13);
+        assert_eq!(pm.get_real(Protocol::Tcp, 8080), None);
+        assert_eq!(pm.get_virtual(Protocol::Tcp, 40002), None);
     }
 }
