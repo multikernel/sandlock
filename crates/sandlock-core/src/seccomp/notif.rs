@@ -500,12 +500,18 @@ impl NetworkPolicy {
     }
 }
 
+pub(crate) fn is_rename_syscall(nr: i64) -> bool {
+    nr == libc::SYS_renameat2 || Some(nr) == arch::sys_renameat() || Some(nr) == arch::sys_rename()
+}
+
 /// Check if a path-bearing notification targets a denied path.
 ///
-/// For two-path syscalls (renameat2, linkat), checks both source and
-/// destination paths — a denied file must not be linked, renamed, or
-/// overwritten. Single-path destructive syscalls (truncate, unlinkat) are
-/// gated too: a denied file must not be wiped or deleted.
+/// For two-path syscalls (linkat), checks both source and destination paths —
+/// a denied file must not be linked or overwritten. Rename syscalls bypass
+/// this pre-check and are enforced instead on pinned parent directory
+/// descriptors via `on_behalf_rename`, chroot rename, or COW rename.
+/// Single-path destructive syscalls (truncate, unlinkat) are gated here too:
+/// a denied file must not be wiped or deleted.
 ///
 /// Each resolved path is checked both as-is (lexical normalization) and
 /// after following symlinks via `canonicalize`.  This prevents bypass via
@@ -1356,8 +1362,512 @@ async fn on_behalf_open(
     }
 }
 
+// ============================================================
+// Pinned-fd on-behalf rename (non-chroot fs-deny path)
+// ============================================================
+
+/// Decoded arguments of a `rename` / `renameat` / `renameat2` notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RenameArgs {
+    pub(crate) olddirfd: i64,
+    pub(crate) oldpath_ptr: u64,
+    pub(crate) newdirfd: i64,
+    pub(crate) newpath_ptr: u64,
+    pub(crate) flags: libc::c_uint,
+}
+
+/// Extract `(olddirfd, oldpath_ptr, newdirfd, newpath_ptr, flags)` from a
+/// rename-family notification.
+pub(crate) fn decode_rename_args(notif: &SeccompNotif) -> Option<RenameArgs> {
+    let nr = notif.data.nr as i64;
+    let a = notif.data.args;
+    if nr == libc::SYS_renameat2 {
+        Some(RenameArgs {
+            olddirfd: a[0] as i64,
+            oldpath_ptr: a[1],
+            newdirfd: a[2] as i64,
+            newpath_ptr: a[3],
+            flags: (a[4] & 0xffff_ffff) as libc::c_uint,
+        })
+    } else if Some(nr) == arch::sys_renameat() {
+        Some(RenameArgs {
+            olddirfd: a[0] as i64,
+            oldpath_ptr: a[1],
+            newdirfd: a[2] as i64,
+            newpath_ptr: a[3],
+            flags: 0,
+        })
+    } else if Some(nr) == arch::sys_rename() {
+        Some(RenameArgs {
+            olddirfd: libc::AT_FDCWD as i64,
+            oldpath_ptr: a[0],
+            newdirfd: libc::AT_FDCWD as i64,
+            newpath_ptr: a[1],
+            flags: 0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Validate `renameat2` flags upfront.
+pub(crate) fn validate_rename_flags(flags: libc::c_uint) -> Result<(), i32> {
+    use crate::sys::fs::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+        return Err(libc::EINVAL);
+    }
+    if (flags & RENAME_EXCHANGE != 0) && (flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0) {
+        return Err(libc::EINVAL);
+    }
+    Ok(())
+}
+
+/// Read raw NUL-terminated path bytes from tracee memory. Returns `EFAULT` on
+/// null/unmapped addresses and `ENAMETOOLONG` when `max_len` bytes contain no NUL.
+pub(crate) fn read_child_cstr_bytes(
+    notif_fd: RawFd,
+    id: u64,
+    pid: u32,
+    addr: u64,
+    max_len: usize,
+) -> Result<Vec<u8>, i32> {
+    if addr == 0 || max_len == 0 {
+        return Err(libc::EFAULT);
+    }
+    const PAGE_SIZE: u64 = 4096;
+    let mut result = Vec::with_capacity(max_len.min(256));
+    let mut cur = addr;
+    while result.len() < max_len {
+        let page_remaining = PAGE_SIZE - (cur % PAGE_SIZE);
+        let remaining = max_len - result.len();
+        let to_read = page_remaining.min(remaining as u64) as usize;
+        let bytes = read_child_mem(notif_fd, id, pid, cur, to_read).map_err(|_| libc::EFAULT)?;
+        if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+            result.extend_from_slice(&bytes[..nul]);
+            return Ok(result);
+        }
+        result.extend_from_slice(&bytes);
+        cur += to_read as u64;
+    }
+    Err(libc::ENAMETOOLONG)
+}
+
+/// Base directory named by an own-process `/proc` or `/dev/fd` magic prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MagicBase {
+    ChildCwd,
+    HostRoot,
+    ChildFd(i32),
+}
+
+fn next_prefix_component(slice: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut idx = 0;
+    loop {
+        while idx < slice.len() && slice[idx] == b'/' {
+            idx += 1;
+        }
+        if idx >= slice.len() {
+            return None;
+        }
+        let end = slice[idx..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map(|rel| idx + rel)
+            .unwrap_or(slice.len());
+        let comp = &slice[idx..end];
+        let rest_start = slice[end..]
+            .iter()
+            .position(|&b| b != b'/')
+            .map(|rel| end + rel)
+            .unwrap_or(slice.len());
+        let rest = &slice[rest_start..];
+        if comp == b"." {
+            idx = end;
+            continue;
+        }
+        return Some((comp, rest));
+    }
+}
+
+fn parse_u32_ascii(b: &[u8]) -> Option<u32> {
+    if b.is_empty() || !b.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+fn parse_i32_nonneg_ascii(b: &[u8]) -> Option<i32> {
+    if b.is_empty() || !b.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// Rewrite own-task `/proc/{self,thread-self,<tid>,<tgid>}/{cwd,root,fd/N}` and
+/// `/dev/{fd/N,stdin,stdout,stderr}` magic prefixes without stripping `..` in the
+/// remaining tail.
+///
+/// Only collapses redundant `/` and `.` segments while matching the magic
+/// prefix itself so `d/l/..` or `..` after the magic link is preserved verbatim
+/// for kernel resolution.
+pub(crate) fn rewrite_own_magic_prefix(
+    raw: &[u8],
+    tid: u32,
+    tgid: u32,
+) -> Option<(MagicBase, Vec<u8>)> {
+    if !raw.starts_with(b"/") {
+        return None;
+    }
+    let (first, after_first) = next_prefix_component(raw)?;
+    if first == b"dev" {
+        let (second, after_second) = next_prefix_component(after_first)?;
+        return match second {
+            b"stdin" => Some((MagicBase::ChildFd(0), after_second.to_vec())),
+            b"stdout" => Some((MagicBase::ChildFd(1), after_second.to_vec())),
+            b"stderr" => Some((MagicBase::ChildFd(2), after_second.to_vec())),
+            b"fd" => {
+                let (fd_bytes, tail) = next_prefix_component(after_second)?;
+                let fd_num = parse_i32_nonneg_ascii(fd_bytes)?;
+                Some((MagicBase::ChildFd(fd_num), tail.to_vec()))
+            }
+            _ => None,
+        };
+    }
+    if first != b"proc" {
+        return None;
+    }
+    let (task, after_task) = next_prefix_component(after_first)?;
+    let is_own = task == b"self"
+        || task == b"thread-self"
+        || parse_u32_ascii(task).is_some_and(|p| p == tid || p == tgid);
+    if !is_own {
+        return None;
+    }
+    let (mut member, mut after_member) = next_prefix_component(after_task)?;
+    if member == b"task" {
+        let (sub_tid, after_sub) = next_prefix_component(after_member)?;
+        if parse_u32_ascii(sub_tid) != Some(tid) {
+            return None;
+        }
+        (member, after_member) = next_prefix_component(after_sub)?;
+    }
+    match member {
+        b"cwd" => Some((MagicBase::ChildCwd, after_member.to_vec())),
+        b"root" => Some((MagicBase::HostRoot, after_member.to_vec())),
+        b"fd" => {
+            let (fd_bytes, tail) = next_prefix_component(after_member)?;
+            let fd_num = parse_i32_nonneg_ascii(fd_bytes)?;
+            Some((MagicBase::ChildFd(fd_num), tail.to_vec()))
+        }
+        _ => None,
+    }
+}
+
+fn open_magic_base(pid: u32, base: &MagicBase) -> Result<OwnedFd, i32> {
+    use std::os::unix::io::FromRawFd;
+    match base {
+        MagicBase::ChildCwd => open_base_dir(pid, libc::AT_FDCWD as i64),
+        MagicBase::HostRoot => {
+            let root = std::ffi::CString::new("/").unwrap();
+            let fd = unsafe {
+                libc::open(
+                    root.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                Err(last_errno(libc::EACCES))
+            } else {
+                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            }
+        }
+        MagicBase::ChildFd(target_fd) => dup_fd_from_pid(pid, *target_fd).map_err(|_| libc::ENOENT),
+    }
+}
+
+/// Pin a rename argument's parent directory via `openat2(..., RESOLVE_NO_MAGICLINKS)`
+/// without collapsing `..` beforehand.
+pub(crate) fn pin_parent_dir(
+    notif: &SeccompNotif,
+    dirfd: i64,
+    parent_bytes: Option<&[u8]>,
+    processes: &super::state::ProcessIndex,
+) -> Result<(OwnedFd, std::path::PathBuf), i32> {
+    let tid = notif.pid;
+    let tgid = processes
+        .tgid_of(tid as i32)
+        .map(|t| t as u32)
+        .unwrap_or_else(|| tgid_of(tid).unwrap_or(tid));
+
+    let (base_fd, rel_bytes): (OwnedFd, Vec<u8>) = match parent_bytes {
+        None => (open_base_dir(tid, dirfd)?, b".".to_vec()),
+        Some(raw_parent) if raw_parent.starts_with(b"/") => {
+            if let Some((magic, tail)) = rewrite_own_magic_prefix(raw_parent, tid, tgid) {
+                let rel = if tail.is_empty() { b".".to_vec() } else { tail };
+                (open_magic_base(tid, &magic)?, rel)
+            } else {
+                let base = open_magic_base(tid, &MagicBase::HostRoot)?;
+                let stripped = raw_parent
+                    .iter()
+                    .position(|&b| b != b'/')
+                    .map(|idx| &raw_parent[idx..])
+                    .unwrap_or(b"");
+                let rel = if stripped.is_empty() {
+                    b".".to_vec()
+                } else {
+                    stripped.to_vec()
+                };
+                (base, rel)
+            }
+        }
+        Some(raw_parent) => (open_base_dir(tid, dirfd)?, raw_parent.to_vec()),
+    };
+
+    let c_rel = std::ffi::CString::new(rel_bytes).map_err(|_| libc::EINVAL)?;
+    let mut parent_fd = openat2_at(
+        base_fd.as_raw_fd(),
+        &c_rel,
+        (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        0,
+        RESOLVE_NO_MAGICLINKS,
+    )?;
+    let mut parent_real = realpath_of_fd(parent_fd.as_raw_fd()).ok_or(libc::EACCES)?;
+    if let Some(reprobed) = reprobe_in_callers_proc(&parent_real, tid, false, processes) {
+        let (rfd, rreal) = reprobed?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(rfd.as_raw_fd(), &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        {
+            return Err(libc::ENOTDIR);
+        }
+        parent_fd = rfd;
+        parent_real = rreal;
+    }
+    Ok((parent_fd, parent_real))
+}
+
+/// Pinned parent directory + unresolved final leaf name for a rename argument.
+pub(crate) struct PinnedRenameTarget {
+    pub(crate) parent_fd: OwnedFd,
+    pub(crate) pin_fd_path: Option<std::path::PathBuf>,
+    pub(crate) leaf_cstr: std::ffi::CString,
+    pub(crate) leaf_trimmed: std::ffi::OsString,
+    pub(crate) parent_real: std::path::PathBuf,
+    pub(crate) entry_real: std::path::PathBuf,
+}
+
+fn pin_rename_target(
+    notif: &SeccompNotif,
+    dirfd: i64,
+    raw: &[u8],
+    pfs: &super::state::PolicyFnState,
+    processes: &super::state::ProcessIndex,
+) -> Result<PinnedRenameTarget, i32> {
+    use std::os::unix::ffi::OsStrExt;
+    if raw.is_empty() {
+        return Err(libc::ENOENT);
+    }
+    let Some((parent_bytes, leaf_bytes, leaf_trimmed_bytes)) =
+        crate::sys::fs::split_parent_and_leaf_bytes(raw)
+    else {
+        if pfs.is_path_denied("/") || pfs.is_ancestor_of_denied("/") {
+            return Err(libc::EACCES);
+        }
+        return Err(libc::EBUSY);
+    };
+
+    let (parent_fd, parent_real) = pin_parent_dir(notif, dirfd, parent_bytes, processes)?;
+    if leaf_trimmed_bytes == b"." || leaf_trimmed_bytes == b".." {
+        let p_str = parent_real.to_string_lossy();
+        if pfs.is_path_denied(&p_str) || pfs.is_ancestor_of_denied(&p_str) {
+            return Err(libc::EACCES);
+        }
+        return Err(libc::EBUSY);
+    }
+
+    let pin_fd_path = realpath_of_fd(parent_fd.as_raw_fd());
+    let leaf_cstr = std::ffi::CString::new(leaf_bytes).map_err(|_| libc::EINVAL)?;
+    let leaf_trimmed = std::ffi::OsStr::from_bytes(leaf_trimmed_bytes).to_os_string();
+    let entry_real = parent_real.join(&leaf_trimmed);
+    Ok(PinnedRenameTarget {
+        parent_fd,
+        pin_fd_path,
+        leaf_cstr,
+        leaf_trimmed,
+        parent_real,
+        entry_real,
+    })
+}
+
+/// Shared deny + write-grant verdict for direct on-behalf renames and COW renames.
+/// Enforces exact path denies, ancestor-of-denied checks, nofollow `FileId`
+/// identity checks (catching hardlinks without following a final symlink),
+/// hidden `/proc` & `/sys` blocks, and `fs_writable` grants on `parent_real`
+/// when a Landlock allowlist is configured.
+pub(crate) fn deny_rename_path_and_grant(
+    parent_real: &std::path::Path,
+    entry_real: &std::path::Path,
+    nofollow_id: Option<&super::state::FileId>,
+    policy: &NotifPolicy,
+    pfs: &super::state::PolicyFnState,
+    processes: &super::state::ProcessIndex,
+    caller_tid: u32,
+) -> Option<i32> {
+    let entry_str = entry_real.to_string_lossy();
+    let parent_str = parent_real.to_string_lossy();
+    let tgid = processes.tgid_of(caller_tid as i32);
+    let entry_self_forms = tgid
+        .map(|tgid| crate::procfs::own_proc_self_forms(&entry_str, caller_tid as i32, tgid))
+        .unwrap_or_default();
+    let parent_self_forms = tgid
+        .map(|tgid| crate::procfs::own_proc_self_forms(&parent_str, caller_tid as i32, tgid))
+        .unwrap_or_default();
+
+    let entry_denied = std::iter::once(entry_str.as_ref())
+        .chain(entry_self_forms.iter().map(String::as_str))
+        .any(|s| pfs.is_path_denied(s) || pfs.is_ancestor_of_denied(s));
+    if entry_denied {
+        return Some(libc::EACCES);
+    }
+    if std::iter::once(parent_str.as_ref())
+        .chain(parent_self_forms.iter().map(String::as_str))
+        .any(|s| pfs.is_path_denied(s))
+    {
+        return Some(libc::EACCES);
+    }
+    if let Some(id) = nofollow_id {
+        if pfs.is_id_denied(id) {
+            return Some(libc::EACCES);
+        }
+    }
+
+    if crate::procfs::is_hidden_proc_path(&entry_str, processes)
+        || crate::procfs::is_hidden_proc_path(&parent_str, processes)
+        || crate::sysfs::is_sysfs_path(entry_real)
+        || crate::sysfs::is_sysfs_path(parent_real)
+    {
+        return Some(libc::EACCES);
+    }
+
+    if !policy.chroot_readable.is_empty() || !policy.chroot_writable.is_empty() {
+        let granted = policy
+            .chroot_writable
+            .iter()
+            .any(|grant| grant.covers(parent_real))
+            || parent_self_forms.iter().any(|form| {
+                policy
+                    .chroot_writable
+                    .iter()
+                    .filter_map(|grant| grant.path())
+                    .any(|grant| crate::procfs::own_grant_covers(form, &grant))
+            });
+        if !granted {
+            return Some(libc::EACCES);
+        }
+    }
+    None
+}
+
+pub(crate) fn deny_rename_verdict(
+    target: &PinnedRenameTarget,
+    policy: &NotifPolicy,
+    pfs: &super::state::PolicyFnState,
+    processes: &super::state::ProcessIndex,
+    caller_tid: u32,
+) -> Option<i32> {
+    use std::os::unix::ffi::OsStrExt;
+    let id = std::ffi::CString::new(target.leaf_trimmed.as_bytes())
+        .ok()
+        .and_then(|c| super::state::file_id_at_nofollow(target.parent_fd.as_raw_fd(), &c));
+    deny_rename_path_and_grant(
+        &target.parent_real,
+        &target.entry_real,
+        id.as_ref(),
+        policy,
+        pfs,
+        processes,
+        caller_tid,
+    )
+}
+
+/// Perform `rename` / `renameat` / `renameat2` on behalf of the child using
+/// pinned parent fds and unresolved leaf names.
+async fn on_behalf_rename(
+    notif: &SeccompNotif,
+    ctx: &super::ctx::SupervisorCtx,
+    pfs: &super::state::PolicyFnState,
+    notif_fd: RawFd,
+) -> NotifAction {
+    let Some(args) = decode_rename_args(notif) else {
+        return NotifAction::Continue;
+    };
+    if let Err(errno) = validate_rename_flags(args.flags) {
+        return NotifAction::Errno(errno);
+    }
+    let old_raw = match read_child_cstr_bytes(
+        notif_fd,
+        notif.id,
+        notif.pid,
+        args.oldpath_ptr,
+        libc::PATH_MAX as usize,
+    ) {
+        Ok(b) => b,
+        Err(e) => return NotifAction::Errno(e),
+    };
+    let new_raw = match read_child_cstr_bytes(
+        notif_fd,
+        notif.id,
+        notif.pid,
+        args.newpath_ptr,
+        libc::PATH_MAX as usize,
+    ) {
+        Ok(b) => b,
+        Err(e) => return NotifAction::Errno(e),
+    };
+
+    let policy = &*ctx.policy;
+    let processes = &*ctx.processes;
+    let old = match pin_rename_target(notif, args.olddirfd, &old_raw, pfs, processes) {
+        Ok(t) => t,
+        Err(e) => return NotifAction::Errno(e),
+    };
+    if let Some(errno) = deny_rename_verdict(&old, policy, pfs, processes, notif.pid) {
+        return NotifAction::Errno(errno);
+    }
+
+    let new = match pin_rename_target(notif, args.newdirfd, &new_raw, pfs, processes) {
+        Ok(t) => t,
+        Err(e) => return NotifAction::Errno(e),
+    };
+    if let Some(errno) = deny_rename_verdict(&new, policy, pfs, processes, notif.pid) {
+        return NotifAction::Errno(errno);
+    }
+
+    if id_valid(notif_fd, notif.id).is_err() {
+        return NotifAction::Errno(libc::EINTR);
+    }
+    if old.pin_fd_path.is_none()
+        || old.pin_fd_path != realpath_of_fd(old.parent_fd.as_raw_fd())
+        || new.pin_fd_path.is_none()
+        || new.pin_fd_path != realpath_of_fd(new.parent_fd.as_raw_fd())
+    {
+        return NotifAction::Errno(libc::EACCES);
+    }
+
+    match crate::sys::fs::renameat2_pinned(
+        old.parent_fd.as_raw_fd(),
+        &old.leaf_cstr,
+        new.parent_fd.as_raw_fd(),
+        &new.leaf_cstr,
+        args.flags,
+    ) {
+        Ok(()) => NotifAction::ReturnValue(0),
+        Err(errno) => NotifAction::Errno(errno),
+    }
+}
+
 /// Read the thread-group leader (Tgid) of a thread from `/proc/<tid>/status`.
-fn tgid_of(tid: u32) -> Option<u32> {
+pub(crate) fn tgid_of(tid: u32) -> Option<u32> {
     let status = std::fs::read_to_string(format!("/proc/{}/status", tid)).ok()?;
     status
         .lines()
@@ -3028,7 +3538,9 @@ async fn handle_notification(
         .then(|| OpenRequest::decode(&notif, fd, policy, &ctx.processes))
         .flatten()
         .map(Arc::new);
-    let gated = has_denied && super::filter::fs_denied_path_syscalls().contains(&nr);
+    let gated = has_denied
+        && !is_rename_syscall(nr)
+        && super::filter::fs_denied_path_syscalls().contains(&nr);
     let denied = gated
         && (is_path_denied_for_notif(&*ctx.policy_fn.lock().await, &notif, fd)
             || merged_path_denied(ctx, &notif, fd).await);
@@ -3102,6 +3614,14 @@ async fn decide(
             let pfs = ctx.policy_fn.lock().await;
             action = on_behalf_open(&notif, open, ctx, &pfs, fd, has_denied).await;
         }
+    }
+    if matches!(action, NotifAction::Continue)
+        && policy.chroot_root.is_none()
+        && has_denied
+        && is_rename_syscall(nr)
+    {
+        let pfs = ctx.policy_fn.lock().await;
+        action = on_behalf_rename(&notif, ctx, &pfs, fd).await;
     }
 
     // A handler that opened the file itself hands the child a descriptor the
@@ -4266,5 +4786,158 @@ mod tests {
         assert!(policy.allows("::ffff:1.2.3.4".parse().unwrap(), 443));
         assert!(policy.allows("::ffff:10.1.2.3".parse().unwrap(), 443));
         assert!(!policy.allows("::ffff:8.8.8.8".parse().unwrap(), 443));
+    }
+
+    #[test]
+    fn rewrite_own_magic_prefix_preserves_dotdot_in_tail() {
+        assert_eq!(
+            rewrite_own_magic_prefix(b"/proc/self/cwd", 100, 100),
+            Some((MagicBase::ChildCwd, Vec::new()))
+        );
+        assert_eq!(
+            rewrite_own_magic_prefix(b"/proc/self/cwd/d/l/..", 100, 100),
+            Some((MagicBase::ChildCwd, b"d/l/..".to_vec()))
+        );
+        assert_eq!(
+            rewrite_own_magic_prefix(b"/proc/thread-self/./root/ws/parent", 101, 100),
+            Some((MagicBase::HostRoot, b"ws/parent".to_vec()))
+        );
+        assert_eq!(
+            rewrite_own_magic_prefix(b"/proc/100/task/101/fd/7/sub/..", 101, 100),
+            Some((MagicBase::ChildFd(7), b"sub/..".to_vec()))
+        );
+        assert_eq!(
+            rewrite_own_magic_prefix(b"/dev/fd/5/a/../b", 101, 100),
+            Some((MagicBase::ChildFd(5), b"a/../b".to_vec()))
+        );
+        assert!(rewrite_own_magic_prefix(b"/proc/999999/cwd/parent", 101, 100).is_none());
+        assert!(rewrite_own_magic_prefix(b"/proc/self/..", 101, 100).is_none());
+        assert!(rewrite_own_magic_prefix(b"relative/proc/self/cwd", 101, 100).is_none());
+    }
+
+    #[test]
+    fn pin_rename_target_resolves_symlink_before_dotdot_and_preserves_symlink_leaf() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::os::unix::io::FromRawFd;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        let parent = ws.join("parent");
+        let secretdir = parent.join("secretdir");
+        let xdir = ws.join("x");
+        let ddir = ws.join("d");
+        std::fs::create_dir_all(&secretdir).unwrap();
+        std::fs::create_dir_all(&xdir).unwrap();
+        std::fs::create_dir_all(&ddir).unwrap();
+        std::fs::write(secretdir.join("s.txt"), "TOP_SECRET").unwrap();
+        std::fs::hard_link(secretdir.join("s.txt"), ws.join("hard_to_secret")).unwrap();
+        symlink(&xdir, ddir.join("l")).unwrap();
+        symlink(&parent, ddir.join("link_to_parent")).unwrap();
+
+        let self_pid = std::process::id();
+        let processes = super::super::state::ProcessIndex::new();
+        let _ = processes.register(self_pid as i32);
+        let pfs = super::super::state::PolicyFnState::new();
+        pfs.denied.deny(&secretdir.to_string_lossy());
+        pfs.denied.deny(&secretdir.join("s.txt").to_string_lossy());
+
+        let policy = NotifPolicy {
+            max_memory_bytes: 0,
+            max_processes: 0,
+            features: Default::default(),
+            notif_wait_killable: true,
+            time_offset: 0,
+            num_cpus: None,
+            sysfs: Default::default(),
+            chroot_root: None,
+            chroot_readable: vec![crate::grant::Grant::from(ws.as_path())],
+            chroot_writable: vec![crate::grant::Grant::from(ws.as_path())],
+            chroot_denied: Vec::new(),
+            chroot_mounts: Vec::new(),
+            chroot_mount_ro: Vec::new(),
+            deterministic_dirs: false,
+            virtual_hostname: None,
+            uname: Default::default(),
+            virtual_etc_hosts: String::new(),
+            ca_inject_paths: Vec::new(),
+            ca_inject_pem: None,
+        };
+
+        let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
+        notif.pid = self_pid;
+
+        let c_ws = std::ffi::CString::new(ws.as_os_str().as_bytes()).unwrap();
+        let ws_fd = unsafe {
+            libc::open(
+                c_ws.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(ws_fd >= 0);
+        let _ws_guard = unsafe { OwnedFd::from_raw_fd(ws_fd) };
+
+        // 1. d/l/../parent where d/l -> ws/x resolves to ws/parent -> BLOCKED.
+        let pinned_bypass =
+            pin_rename_target(&notif, ws_fd as i64, b"d/l/../parent", &pfs, &processes).unwrap();
+        assert_eq!(pinned_bypass.entry_real, parent);
+        assert_eq!(
+            deny_rename_verdict(&pinned_bypass, &policy, &pfs, &processes, self_pid),
+            Some(libc::EACCES)
+        );
+
+        // 2. /proc/self/fd/<ws_fd>/parent -> BLOCKED.
+        let proc_magic = format!("/proc/self/fd/{}/parent", ws_fd);
+        let pinned_magic = pin_rename_target(
+            &notif,
+            libc::AT_FDCWD as i64,
+            proc_magic.as_bytes(),
+            &pfs,
+            &processes,
+        )
+        .unwrap();
+        assert_eq!(pinned_magic.entry_real, parent);
+        assert_eq!(
+            deny_rename_verdict(&pinned_magic, &policy, &pfs, &processes, self_pid),
+            Some(libc::EACCES)
+        );
+
+        // 3. Symlink pointing to ancestor dir: moving the symlink itself is ALLOWED.
+        let pinned_sym =
+            pin_rename_target(&notif, ws_fd as i64, b"d/link_to_parent", &pfs, &processes).unwrap();
+        assert_eq!(pinned_sym.entry_real, ddir.join("link_to_parent"));
+        assert_eq!(
+            deny_rename_verdict(&pinned_sym, &policy, &pfs, &processes, self_pid),
+            None
+        );
+
+        // 4. Hardlink to denied file: nofollow FileId catches it when FIDs exist.
+        let pinned_hard =
+            pin_rename_target(&notif, ws_fd as i64, b"hard_to_secret", &pfs, &processes).unwrap();
+        if crate::seccomp::state::file_id_of_path(&secretdir.join("s.txt").to_string_lossy())
+            .is_some()
+        {
+            assert_eq!(
+                deny_rename_verdict(&pinned_hard, &policy, &pfs, &processes, self_pid),
+                Some(libc::EACCES)
+            );
+        }
+
+        // 5. Parent outside writable grant -> BLOCKED.
+        let outside_dir = tempfile::TempDir::new().unwrap();
+        let outside_canon = std::fs::canonicalize(outside_dir.path()).unwrap();
+        let outside_file = outside_canon.join("x");
+        let pinned_out = pin_rename_target(
+            &notif,
+            libc::AT_FDCWD as i64,
+            outside_file.as_os_str().as_bytes(),
+            &pfs,
+            &processes,
+        )
+        .unwrap();
+        assert_eq!(
+            deny_rename_verdict(&pinned_out, &policy, &pfs, &processes, self_pid),
+            Some(libc::EACCES)
+        );
     }
 }

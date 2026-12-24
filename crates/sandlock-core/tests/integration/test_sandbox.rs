@@ -522,6 +522,373 @@ async fn test_denied_path_rename_blocked() {
     );
 }
 
+#[tokio::test]
+async fn test_denied_dir_ancestor_rename_blocked() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let parent = tmp.path().join("parent");
+    let secretdir = parent.join("secretdir");
+    let secret = secretdir.join("s.txt");
+    let sibling = tmp.path().join("sibling");
+    std::fs::create_dir_all(&secretdir).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(&secret, "TOP_SECRET").unwrap();
+
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/proc")
+        .fs_read("/etc")
+        .fs_read(tmp.path())
+        .fs_write(tmp.path())
+        .fs_deny(&secretdir)
+        .build()
+        .unwrap();
+
+    let moved_parent = tmp.path().join("moved_parent");
+    let cmd = format!(
+        "mv {} {} 2>/dev/null",
+        parent.display(),
+        moved_parent.display(),
+    );
+    let mv_res = policy.clone().run(&["sh", "-c", &cmd]).await.unwrap();
+    assert!(
+        !mv_res.success(),
+        "ancestor directory rename must be blocked"
+    );
+    assert!(parent.exists());
+    assert!(!moved_parent.exists());
+
+    let rw_cmd = format!(
+        "cat {} 2>/dev/null; echo OVERWRITTEN > {} 2>/dev/null",
+        secret.display(),
+        secret.display(),
+    );
+    let rw_res = policy.clone().run(&["sh", "-c", &rw_cmd]).await.unwrap();
+    assert!(
+        rw_res
+            .stdout_str()
+            .map_or(true, |s| !s.contains("TOP_SECRET")),
+        "denied nested file content must remain unreadable"
+    );
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOP_SECRET");
+
+    let sibling_moved = tmp.path().join("sibling_moved");
+    let sib_cmd = format!("mv {} {}", sibling.display(), sibling_moved.display());
+    let sib_res = policy.run(&["sh", "-c", &sib_cmd]).await.unwrap();
+    assert!(
+        sib_res.success(),
+        "renaming unrelated sibling directory should remain allowed"
+    );
+    assert!(sibling_moved.exists());
+    assert!(!sibling.exists());
+}
+
+#[tokio::test]
+async fn test_denied_dir_ancestor_symlink_dotdot_rename_blocked() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = std::fs::canonicalize(tmp.path()).unwrap();
+    let parent = ws.join("parent");
+    let secretdir = parent.join("secretdir");
+    let secret = secretdir.join("s.txt");
+    let xdir = ws.join("x");
+    let ddir = ws.join("d");
+    std::fs::create_dir_all(&secretdir).unwrap();
+    std::fs::create_dir_all(&xdir).unwrap();
+    std::fs::create_dir_all(&ddir).unwrap();
+    std::fs::write(&secret, "TOP_SECRET").unwrap();
+    std::os::unix::fs::symlink(&xdir, ddir.join("l")).unwrap();
+
+    let policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/proc")
+        .fs_read("/etc")
+        .fs_read(&ws)
+        .fs_write(&ws)
+        .fs_deny(&secretdir)
+        .build()
+        .unwrap();
+
+    let moved_parent = ws.join("moved_parent");
+    let cmd = format!(
+        "mv {}/d/l/../parent {} 2>/dev/null",
+        ws.display(),
+        moved_parent.display(),
+    );
+    let mv_res = policy.clone().run(&["sh", "-c", &cmd]).await.unwrap();
+    assert!(
+        !mv_res.success(),
+        "symlink + dotdot ancestor directory rename must be blocked"
+    );
+    assert!(parent.exists());
+    assert!(!moved_parent.exists());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOP_SECRET");
+}
+
+#[tokio::test]
+async fn test_denied_dir_ancestor_proc_self_cwd_rename_blocked() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = std::fs::canonicalize(tmp.path()).unwrap();
+    let parent = ws.join("parent");
+    let secretdir = parent.join("secretdir");
+    let secret = secretdir.join("s.txt");
+    let xdir = ws.join("x");
+    let ddir = ws.join("d");
+    std::fs::create_dir_all(&secretdir).unwrap();
+    std::fs::create_dir_all(&xdir).unwrap();
+    std::fs::create_dir_all(&ddir).unwrap();
+    std::fs::write(&secret, "TOP_SECRET").unwrap();
+    std::os::unix::fs::symlink(&xdir, ddir.join("l")).unwrap();
+
+    // Child cwd (`ws`) deliberately differs from the test runner/supervisor cwd.
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/proc")
+        .fs_read("/etc")
+        .fs_read(&ws)
+        .fs_write(&ws)
+        .cwd(&ws)
+        .fs_deny(&secretdir)
+        .build()
+        .unwrap();
+
+    let moved1 = ws.join("moved_proc_cwd");
+    let moved2 = ws.join("moved_proc_cwd_dotdot");
+    let mv_res = policy
+        .clone()
+        .run(&[
+            "sh",
+            "-c",
+            &format!("mv /proc/self/cwd/parent {} 2>/dev/null", moved1.display()),
+        ])
+        .await
+        .unwrap();
+    assert!(!mv_res.success(), "/proc/self/cwd/parent must be blocked");
+    assert!(parent.exists());
+    assert!(!moved1.exists());
+
+    let mv_res2 = policy
+        .run(&[
+            "sh",
+            "-c",
+            &format!(
+                "mv /proc/self/cwd/d/l/../parent {} 2>/dev/null",
+                moved2.display()
+            ),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !mv_res2.success(),
+        "/proc/self/cwd/d/l/../parent must be blocked"
+    );
+    assert!(parent.exists());
+    assert!(!moved2.exists());
+}
+
+#[tokio::test]
+async fn test_denied_dir_symlink_to_ancestor_rename_allowed() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = std::fs::canonicalize(tmp.path()).unwrap();
+    let parent = ws.join("parent");
+    let secretdir = parent.join("secretdir");
+    let secret = secretdir.join("s.txt");
+    let ddir = ws.join("d");
+    std::fs::create_dir_all(&secretdir).unwrap();
+    std::fs::create_dir_all(&ddir).unwrap();
+    std::fs::write(&secret, "TOP_SECRET").unwrap();
+    let link_old = ddir.join("link_to_parent");
+    let link_new = ddir.join("link_moved");
+    std::os::unix::fs::symlink(&parent, &link_old).unwrap();
+
+    let policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/proc")
+        .fs_read("/etc")
+        .fs_read(&ws)
+        .fs_write(&ws)
+        .fs_deny(&secretdir)
+        .build()
+        .unwrap();
+
+    let cmd = format!("mv {} {}", link_old.display(), link_new.display());
+    let res = policy.clone().run(&["sh", "-c", &cmd]).await.unwrap();
+    assert!(
+        res.success(),
+        "renaming a symlink that merely points to an ancestor must be allowed, stderr={}",
+        res.stderr_str().unwrap_or("")
+    );
+    assert!(!link_old.exists());
+    assert!(link_new
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(parent.exists());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOP_SECRET");
+}
+
+#[tokio::test]
+async fn test_denied_dir_rename_exchange_blocked_and_sibling_allowed() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = std::fs::canonicalize(tmp.path()).unwrap();
+    let parent = ws.join("parent");
+    let secretdir = parent.join("secretdir");
+    let secret = secretdir.join("s.txt");
+    let sib_a = ws.join("sib_a");
+    let sib_b = ws.join("sib_b");
+    std::fs::create_dir_all(&secretdir).unwrap();
+    std::fs::create_dir_all(&sib_a).unwrap();
+    std::fs::create_dir_all(&sib_b).unwrap();
+    std::fs::write(&secret, "TOP_SECRET").unwrap();
+    std::fs::write(sib_a.join("tag.txt"), "from_a").unwrap();
+    std::fs::write(sib_b.join("tag.txt"), "from_b").unwrap();
+
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/proc")
+        .fs_read("/etc")
+        .fs_read(&ws)
+        .fs_write(&ws)
+        .fs_deny(&secretdir)
+        .build()
+        .unwrap();
+
+    let nr = libc::SYS_renameat2;
+    let script_fwd = format!(
+        "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True);          rc = libc.syscall({nr}, -100, b'{}', -100, b'{}', 2);          sys.exit(0 if rc == 0 else 1)",
+        parent.display(),
+        sib_a.display(),
+    );
+    let res_fwd = policy
+        .clone()
+        .run(&["python3", "-c", &script_fwd])
+        .await
+        .unwrap();
+    assert!(
+        !res_fwd.success(),
+        "RENAME_EXCHANGE(ancestor, sibling) must fail"
+    );
+
+    let script_rev = format!(
+        "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True);          rc = libc.syscall({nr}, -100, b'{}', -100, b'{}', 2);          sys.exit(0 if rc == 0 else 1)",
+        sib_a.display(),
+        parent.display(),
+    );
+    let res_rev = policy
+        .clone()
+        .run(&["python3", "-c", &script_rev])
+        .await
+        .unwrap();
+    assert!(
+        !res_rev.success(),
+        "RENAME_EXCHANGE(sibling, ancestor) must fail"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sib_a.join("tag.txt")).unwrap(),
+        "from_a"
+    );
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "TOP_SECRET");
+
+    let script_sib = format!(
+        "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True);          rc = libc.syscall({nr}, -100, b'{}', -100, b'{}', 2);          sys.exit(0 if rc == 0 else 1)",
+        sib_a.display(),
+        sib_b.display(),
+    );
+    let res_sib = policy.run(&["python3", "-c", &script_sib]).await.unwrap();
+    assert!(
+        res_sib.success(),
+        "RENAME_EXCHANGE(sib_a, sib_b) should succeed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sib_a.join("tag.txt")).unwrap(),
+        "from_b"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sib_b.join("tag.txt")).unwrap(),
+        "from_a"
+    );
+}
+
+#[tokio::test]
+async fn test_on_behalf_rename_enforces_write_grants() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let rw_dir = base.join("rw");
+    let ro_dir = base.join("ro");
+    std::fs::create_dir_all(&rw_dir).unwrap();
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    std::fs::write(rw_dir.join("secret.txt"), "SECRET").unwrap();
+    std::fs::write(rw_dir.join("from_rw.txt"), "RW").unwrap();
+    std::fs::write(ro_dir.join("from_ro.txt"), "RO").unwrap();
+
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/proc")
+        .fs_read("/etc")
+        .fs_read(&ro_dir)
+        .fs_read(&rw_dir)
+        .fs_write(&rw_dir)
+        .fs_deny(rw_dir.join("secret.txt"))
+        .build()
+        .unwrap();
+
+    let res1 = policy
+        .clone()
+        .run(&[
+            "sh",
+            "-c",
+            &format!(
+                "mv {} {} 2>/dev/null",
+                rw_dir.join("from_rw.txt").display(),
+                ro_dir.join("escaped.txt").display()
+            ),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !res1.success(),
+        "rename into read-only tree must be blocked"
+    );
+    assert!(rw_dir.join("from_rw.txt").exists());
+    assert!(!ro_dir.join("escaped.txt").exists());
+
+    let res2 = policy
+        .run(&[
+            "sh",
+            "-c",
+            &format!(
+                "mv {} {} 2>/dev/null",
+                ro_dir.join("from_ro.txt").display(),
+                rw_dir.join("stolen.txt").display()
+            ),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !res2.success(),
+        "rename out of read-only tree must be blocked"
+    );
+    assert!(ro_dir.join("from_ro.txt").exists());
+    assert!(!rw_dir.join("stolen.txt").exists());
+}
+
 /// renameat(2), the middle-generation variant between rename(2) and
 /// renameat2(2), must be deny-gated like the other two: a raw
 /// syscall(SYS_renameat, ...) must not rename a denied file away.

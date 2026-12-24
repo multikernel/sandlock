@@ -17,6 +17,53 @@ const RESOLVE_IN_ROOT: u64 = 0x10;
 /// RESOLVE_NO_SYMLINKS: fail with ELOOP at any symlink, the last one included.
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
+/// Flags for `renameat2(2)`. Defined explicitly so musl/older headers build
+/// consistently across every target architecture.
+pub(crate) const RENAME_NOREPLACE: libc::c_uint = 1 << 0;
+pub(crate) const RENAME_EXCHANGE: libc::c_uint = 1 << 1;
+pub(crate) const RENAME_WHITEOUT: libc::c_uint = 1 << 2;
+
+/// Split raw NUL-free path bytes at the final `/` into
+/// `(parent_bytes, leaf_bytes, leaf_trimmed_bytes)` without normalizing `.` or
+/// `..` components.
+///
+/// Trailing slashes are preserved on `leaf_bytes` so `renameat2(2)` sees them
+/// verbatim (`rename("link/", ...)` returns `ENOTDIR`), whereas
+/// `leaf_trimmed_bytes` strips trailing slashes for policy path checks.
+///
+/// Returns `None` for empty inputs, interior NULs, or all-slash paths (`"/"`).
+/// When there is no `/` before `leaf_trimmed_bytes`, `parent_bytes` is `None`
+/// (relative to the base dirfd `"."`). When the final `/` is at index 0
+/// (`"/foo"` or `"///foo"`), `parent_bytes` is `Some(b"/")`.
+pub(crate) fn split_parent_and_leaf_bytes(raw: &[u8]) -> Option<(Option<&[u8]>, &[u8], &[u8])> {
+    if raw.is_empty() || raw.contains(&0) {
+        return None;
+    }
+    let mut trim_end = raw.len();
+    while trim_end > 0 && raw[trim_end - 1] == b'/' {
+        trim_end -= 1;
+    }
+    if trim_end == 0 {
+        return None;
+    }
+    let head = &raw[..trim_end];
+    let Some(slash_idx) = head.iter().rposition(|&b| b == b'/') else {
+        return Some((None, raw, head));
+    };
+    let leaf = &raw[slash_idx + 1..];
+    let leaf_trimmed = &head[slash_idx + 1..];
+    let mut parent_end = slash_idx;
+    while parent_end > 0 && head[parent_end - 1] == b'/' {
+        parent_end -= 1;
+    }
+    let parent = if parent_end == 0 {
+        b"/".as_slice()
+    } else {
+        &head[..parent_end]
+    };
+    Some((Some(parent), leaf, leaf_trimmed))
+}
+
 /// Kernel `struct open_how` for openat2().
 #[repr(C)]
 struct OpenHow {
@@ -626,8 +673,51 @@ pub(crate) fn list_dir_in_root(root: &Path, rel: &str) -> Result<Vec<String>, i3
     Ok(names)
 }
 
-/// Rename `old_rel` to `new_rel`, both confined within `root`.
-pub(crate) fn renameat_in_root(root: &Path, old_rel: &str, new_rel: &str) -> Result<(), i32> {
+/// Execute `renameat2(2)` (or `renameat(2)` when `flags == 0`) on pinned
+/// parent directory fds and unresolved leaf names.
+pub(crate) fn renameat2_pinned(
+    old_parent_fd: RawFd,
+    old_name: &std::ffi::CStr,
+    new_parent_fd: RawFd,
+    new_name: &std::ffi::CStr,
+    flags: libc::c_uint,
+) -> Result<(), i32> {
+    let rc = if flags == 0 {
+        unsafe {
+            libc::renameat(
+                old_parent_fd,
+                old_name.as_ptr(),
+                new_parent_fd,
+                new_name.as_ptr(),
+            )
+        }
+    } else {
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                old_parent_fd,
+                old_name.as_ptr(),
+                new_parent_fd,
+                new_name.as_ptr(),
+                flags,
+            ) as i32
+        }
+    };
+    if rc < 0 {
+        Err(last_errno(libc::EIO))
+    } else {
+        Ok(())
+    }
+}
+
+/// Rename `old_rel` to `new_rel` with `flags` (`0`, `RENAME_NOREPLACE`,
+/// `RENAME_EXCHANGE`), both confined within `root`.
+pub(crate) fn renameat2_in_root(
+    root: &Path,
+    old_rel: &str,
+    new_rel: &str,
+    flags: libc::c_uint,
+) -> Result<(), i32> {
     let (opfd, ob) = parent_dir_in_root(root, old_rel)?;
     let (npfd, nb) = match parent_dir_in_root(root, new_rel) {
         Ok(v) => v,
@@ -647,14 +737,15 @@ pub(crate) fn renameat_in_root(root: &Path, old_rel: &str, new_rel: &str) -> Res
             return Err(libc::EINVAL);
         }
     };
-    let rc = unsafe { libc::renameat(opfd, cob.as_ptr(), npfd, cnb.as_ptr()) };
-    let err = last_errno(libc::EIO);
+    let res = renameat2_pinned(opfd, &cob, npfd, &cnb, flags);
     close_both();
-    if rc < 0 {
-        Err(err)
-    } else {
-        Ok(())
-    }
+    res
+}
+
+/// Rename `old_rel` to `new_rel`, both confined within `root`.
+#[cfg(test)]
+pub(crate) fn renameat_in_root(root: &Path, old_rel: &str, new_rel: &str) -> Result<(), i32> {
+    renameat2_in_root(root, old_rel, new_rel, 0)
 }
 
 /// Move `src` to `rel` confined within `root`, failing with `EEXIST` rather
@@ -1111,5 +1202,104 @@ mod tests {
             chmod_in_root(root, "evil/group", 0o777),
             Err(libc::ENOENT)
         ));
+    }
+
+    #[test]
+    fn split_parent_and_leaf_bytes_preserves_dotdot_and_trailing_slash() {
+        assert_eq!(
+            split_parent_and_leaf_bytes(b"foo"),
+            Some((None, b"foo".as_slice(), b"foo".as_slice()))
+        );
+        assert_eq!(
+            split_parent_and_leaf_bytes(b"parent/"),
+            Some((None, b"parent/".as_slice(), b"parent".as_slice()))
+        );
+        assert_eq!(
+            split_parent_and_leaf_bytes(b"/foo"),
+            Some((Some(b"/".as_slice()), b"foo".as_slice(), b"foo".as_slice()))
+        );
+        assert_eq!(
+            split_parent_and_leaf_bytes(b"///foo//"),
+            Some((
+                Some(b"/".as_slice()),
+                b"foo//".as_slice(),
+                b"foo".as_slice()
+            ))
+        );
+        assert_eq!(
+            split_parent_and_leaf_bytes(b"d/l/../parent"),
+            Some((
+                Some(b"d/l/..".as_slice()),
+                b"parent".as_slice(),
+                b"parent".as_slice()
+            ))
+        );
+        assert_eq!(
+            split_parent_and_leaf_bytes(b"a//b/"),
+            Some((Some(b"a".as_slice()), b"b/".as_slice(), b"b".as_slice()))
+        );
+        assert!(split_parent_and_leaf_bytes(b"").is_none());
+        assert!(split_parent_and_leaf_bytes(b"/").is_none());
+        assert!(split_parent_and_leaf_bytes(b"///").is_none());
+        assert!(split_parent_and_leaf_bytes(b"a\0b").is_none());
+    }
+
+    #[test]
+    fn renameat2_pinned_and_in_root_support_exchange_and_trailing_slash_on_symlink() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        std::fs::write(root.join("b.txt"), "beta").unwrap();
+        symlink(root.join("dir"), root.join("dir_link")).unwrap();
+
+        let c_root = CString::new(root.as_os_str().as_bytes()).unwrap();
+        let raw_fd = unsafe {
+            libc::open(
+                c_root.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_fd >= 0);
+        let dirfd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let ca = CString::new("a.txt").unwrap();
+        let cb = CString::new("b.txt").unwrap();
+        // RENAME_NOREPLACE rejects existing target.
+        assert_eq!(
+            renameat2_pinned(
+                dirfd.as_raw_fd(),
+                &ca,
+                dirfd.as_raw_fd(),
+                &cb,
+                RENAME_NOREPLACE
+            ),
+            Err(libc::EEXIST)
+        );
+        // RENAME_EXCHANGE swaps the two entries atomically.
+        renameat2_in_root(root, "a.txt", "b.txt", RENAME_EXCHANGE).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "beta");
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "alpha"
+        );
+
+        // Passing trailing slash on a symlink to renameat2_pinned fails with ENOTDIR.
+        let c_link_slash = CString::new("dir_link/").unwrap();
+        let c_moved = CString::new("moved").unwrap();
+        assert_eq!(
+            renameat2_pinned(
+                dirfd.as_raw_fd(),
+                &c_link_slash,
+                dirfd.as_raw_fd(),
+                &c_moved,
+                0
+            ),
+            Err(libc::ENOTDIR)
+        );
+        assert!(root.join("dir").exists());
     }
 }

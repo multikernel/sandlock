@@ -2910,3 +2910,190 @@ async fn test_cow_mkdir_refuses_an_existing_name() {
     assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
     let _ = fs::remove_dir_all(&workdir);
 }
+
+#[tokio::test]
+async fn test_seccomp_cow_denied_ancestor_symlink_dotdot_and_proc_self_cwd() {
+    let raw_workdir = temp_dir("denied-anc-cow");
+    let workdir = std::fs::canonicalize(&raw_workdir).unwrap();
+    let parent = workdir.join("parent");
+    let secretdir = parent.join("secretdir");
+    let secret = secretdir.join("s.txt");
+    let xdir = workdir.join("x");
+    let ddir = workdir.join("d");
+    fs::create_dir_all(&secretdir).unwrap();
+    fs::create_dir_all(&xdir).unwrap();
+    fs::create_dir_all(&ddir).unwrap();
+    fs::write(&secret, "TOP_SECRET").unwrap();
+    std::os::unix::fs::symlink(&xdir, ddir.join("lower_l")).unwrap();
+
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_write(&workdir)
+        .workdir(&workdir)
+        .cwd(&workdir)
+        .fs_deny(&secretdir)
+        .on_exit(BranchAction::Commit)
+        .build()
+        .unwrap();
+
+    // 1. Direct ancestor rename blocked.
+    let r1 = policy
+        .clone()
+        .run(&["sh", "-c", "mv parent moved1 2>/dev/null"])
+        .await
+        .unwrap();
+    assert!(!r1.success(), "COW ancestor rename must be blocked");
+
+    // 2. Lower symlink + `..` traversal blocked.
+    let r2 = policy
+        .clone()
+        .run(&["sh", "-c", "mv d/lower_l/../parent moved2 2>/dev/null"])
+        .await
+        .unwrap();
+    assert!(!r2.success(), "COW d/lower_l/../parent must be blocked");
+
+    // 3. `/proc/self/cwd/parent` blocked.
+    let r3 = policy
+        .clone()
+        .run(&["sh", "-c", "mv /proc/self/cwd/parent moved3 2>/dev/null"])
+        .await
+        .unwrap();
+    assert!(!r3.success(), "COW /proc/self/cwd/parent must be blocked");
+
+    // 4. Upper-only directory + upper symlink + `..` climbing into `parent` blocked.
+    let r4 = policy
+        .run(&[
+            "sh",
+            "-c",
+            "mkdir -p d_upper/sub && ln -s sub d_upper/u_link && mv d_upper/u_link/../../parent moved4 2>/dev/null",
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r4.success(),
+        "COW upper-only symlink + dotdot ancestor rename must be blocked"
+    );
+
+    assert!(parent.exists());
+    assert!(!workdir.join("moved1").exists());
+    assert!(!workdir.join("moved2").exists());
+    assert!(!workdir.join("moved3").exists());
+    assert!(!workdir.join("moved4").exists());
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "TOP_SECRET");
+    let _ = fs::remove_dir_all(&workdir);
+}
+
+#[tokio::test]
+async fn test_seccomp_cow_symlink_to_ancestor_allowed_and_exchange_blocked() {
+    let raw_workdir = temp_dir("denied-sym-exch-cow");
+    let workdir = std::fs::canonicalize(&raw_workdir).unwrap();
+    let parent = workdir.join("parent");
+    let secretdir = parent.join("secretdir");
+    let secret = secretdir.join("s.txt");
+    let ddir = workdir.join("d");
+    let sib_a = workdir.join("sib_a");
+    let sib_b = workdir.join("sib_b");
+    fs::create_dir_all(&secretdir).unwrap();
+    fs::create_dir_all(&ddir).unwrap();
+    fs::create_dir_all(&sib_a).unwrap();
+    fs::create_dir_all(&sib_b).unwrap();
+    fs::write(&secret, "TOP_SECRET").unwrap();
+    fs::write(sib_a.join("tag.txt"), "from_a").unwrap();
+    fs::write(sib_b.join("tag.txt"), "from_b").unwrap();
+    std::os::unix::fs::symlink(&parent, ddir.join("link_to_parent")).unwrap();
+
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_write(&workdir)
+        .workdir(&workdir)
+        .cwd(&workdir)
+        .fs_deny(&secretdir)
+        .on_exit(BranchAction::Commit)
+        .build()
+        .unwrap();
+
+    // 1. Symlink pointing to ancestor directory moves cleanly without chasing target.
+    let r_sym = policy
+        .clone()
+        .run(&["sh", "-c", "mv d/link_to_parent d/link_moved"])
+        .await
+        .unwrap();
+    assert!(
+        r_sym.success(),
+        "COW renaming symlink to ancestor must be allowed: {}",
+        r_sym.stderr_str().unwrap_or("")
+    );
+
+    // 2. RENAME_EXCHANGE on ancestor fails in both directions.
+    let nr = libc::SYS_renameat2;
+    let r_fwd = policy
+        .clone()
+        .run(&[
+            "python3",
+            "-c",
+            &format!(
+                "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True);                  rc = libc.syscall({nr}, -100, b'parent', -100, b'sib_a', 2);                  sys.exit(0 if rc == 0 else 1)"
+            ),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r_fwd.success(),
+        "COW RENAME_EXCHANGE(ancestor, sibling) must fail"
+    );
+
+    let r_rev = policy
+        .clone()
+        .run(&[
+            "python3",
+            "-c",
+            &format!(
+                "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True);                  rc = libc.syscall({nr}, -100, b'sib_a', -100, b'parent', 2);                  sys.exit(0 if rc == 0 else 1)"
+            ),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !r_rev.success(),
+        "COW RENAME_EXCHANGE(sibling, ancestor) must fail"
+    );
+
+    // 3. RENAME_EXCHANGE on siblings swaps contents and commits cleanly.
+    let r_sib = policy
+        .run(&[
+            "python3",
+            "-c",
+            &format!(
+                "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True);                  rc = libc.syscall({nr}, -100, b'sib_a', -100, b'sib_b', 2);                  sys.exit(0 if rc == 0 else 1)"
+            ),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        r_sib.success(),
+        "COW RENAME_EXCHANGE(sib_a, sib_b) should succeed: {}",
+        r_sib.stderr_str().unwrap_or("")
+    );
+
+    assert!(!ddir.join("link_to_parent").exists());
+    assert!(ddir
+        .join("link_moved")
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(sib_a.join("tag.txt")).unwrap(), "from_b");
+    assert_eq!(fs::read_to_string(sib_b.join("tag.txt")).unwrap(), "from_a");
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "TOP_SECRET");
+    let _ = fs::remove_dir_all(&workdir);
+}

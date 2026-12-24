@@ -233,6 +233,26 @@ static int cmd_mv(int argc, char **argv) {
     return 0;
 }
 
+/* ── rename-exchange (renameat2 RENAME_EXCHANGE) ───────────── */
+static int cmd_rename_exchange(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "rename-exchange: missing operand\n"); return 1; }
+    if (syscall(SYS_renameat2, AT_FDCWD, argv[0], AT_FDCWD, argv[1], 2) < 0) {
+        fprintf(stderr, "rename-exchange: %s %s: %s\n", argv[0], argv[1], strerror(errno));
+        return 1;
+    }
+    return 0;
+}
+
+/* ── cd (chdir) ─────────────────────────────────────────────── */
+static int cmd_cd(int argc, char **argv) {
+    if (argc < 1) { fprintf(stderr, "cd: missing operand\n"); return 1; }
+    if (chdir(argv[0]) < 0) {
+        fprintf(stderr, "cd: %s: %s\n", argv[0], strerror(errno));
+        return 1;
+    }
+    return 0;
+}
+
 /* ── ln -s (symlink) ────────────────────────────────────────── */
 static int cmd_ln_s(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "ln: missing operand\n"); return 1; }
@@ -1000,6 +1020,8 @@ static int dispatch(const char *cmd, int argc, char **argv) {
     if (strcmp(cmd, "create") == 0)         return cmd_create(argc, argv);
     if (strcmp(cmd, "rm") == 0)             return cmd_rm(argc, argv);
     if (strcmp(cmd, "mv") == 0)             return cmd_mv(argc, argv);
+    if (strcmp(cmd, "rename-exchange") == 0) return cmd_rename_exchange(argc, argv);
+    if (strcmp(cmd, "cd") == 0)             return cmd_cd(argc, argv);
     if (strcmp(cmd, "ln") == 0) {
         /* ln -s target link (symlink), ln target link (hard link) */
         if (argc >= 1 && strcmp(argv[0], "-s") == 0)
