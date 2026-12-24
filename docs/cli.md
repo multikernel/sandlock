@@ -252,7 +252,8 @@ $ sandlock kill web.local
 Killed sandbox 'web.local'
 ```
 
-Ports show as `virtual→real` when `--port-remap` is active; see
+Ports show as `virtual→real` (UDP ports as `virtual/udp→real`) when
+`--port-remap` is active; see
 [`network.md`](network.md#port-virtualization).
 
 Sandboxes created with SDK registration disabled do not appear here and

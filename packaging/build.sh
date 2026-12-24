@@ -14,6 +14,9 @@ for lib in lib lib64; do
 	sed -e 's|@PREFIX@|/usr|g' -e "s|@LIBDIR@|\${exec_prefix}/$lib|g" -e "s|@VERSION@|$version|g" \
 		"$root/go/sandlock.pc.in" > "$stage/sandlock-$lib.pc"
 done
+soname=$(readelf -d "$stage/libsandlock_ffi.so" | sed -n 's/.*soname: \[\(.*\)\]/\1/p')
+test -n "$soname"
+sed "s|@SONAME@|$soname|g" "$root/packaging/nfpm-dev.yaml" > "$stage/nfpm-dev.yaml"
 
 mkdir -p "$outdir"
 outdir=$(cd "$outdir" && pwd)
@@ -23,5 +26,5 @@ for fmt in deb rpm; do
 	VERSION=$version ARCH=$arch \
 		nfpm package -f "$root/packaging/nfpm.yaml" -p "$fmt" -t "$outdir/"
 	NAME=$dev VERSION=$version ARCH=$arch \
-		nfpm package -f "$root/packaging/nfpm-dev.yaml" -p "$fmt" -t "$outdir/"
+		nfpm package -f "$stage/nfpm-dev.yaml" -p "$fmt" -t "$outdir/"
 done

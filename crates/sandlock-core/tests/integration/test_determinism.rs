@@ -274,15 +274,124 @@ async fn test_deterministic_dirs() {
         out1, out2,
         "Two directory scans should produce identical output with deterministic_dirs"
     );
+}
 
-    // Verify the output is actually sorted (skip dot entries when the runtime
-    // exposes them).
-    let lines: Vec<&str> = out1.lines().filter(|l| *l != "." && *l != "..").collect();
-    let mut sorted = lines.clone();
-    sorted.sort();
+/// Listing order must not depend on creation order, a directory reopened
+/// after a partial read (as GNU rm does) must start over, and deleting
+/// entries while reading must not skip the rest.
+#[tokio::test]
+async fn test_deterministic_dirs_stateless_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().to_str().unwrap().to_string();
+    std::fs::create_dir_all(tmp.path().join("victim/sub")).unwrap();
+    for f in ["victim/a", "victim/b", "victim/sub/x"] {
+        std::fs::write(tmp.path().join(f), b"").unwrap();
+    }
+
+    let policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_write(&base)
+        .deterministic_dirs(true)
+        .build()
+        .unwrap();
+
+    let script = format!(
+        "python3 - <<'PY'\n\
+         import os\n\
+         b = '{base}'\n\
+         for d, names in (('fwd', 'abcdefgh'), ('rev', 'hgfedcba')):\n\
+         \x20   os.mkdir(os.path.join(b, d))\n\
+         \x20   for n in names: open(os.path.join(b, d, n), 'w').close()\n\
+         fwd, rev = os.path.join(b, 'fwd'), os.path.join(b, 'rev')\n\
+         print(os.listdir(fwd) == os.listdir(rev))\n\
+         it = os.scandir(fwd); next(it); it.close()\n\
+         print(len(os.listdir(fwd)))\n\
+         big = os.path.join(b, 'big'); os.mkdir(big)\n\
+         for i in range(3000): open(os.path.join(big, 'f%04d' % i), 'w').close()\n\
+         for e in os.scandir(big): os.unlink(e.path)\n\
+         print(len(os.listdir(big)))\n\
+         PY\n\
+         rm -rf {base}/victim"
+    );
+    let r = policy.clone().run(&["sh", "-c", &script]).await.unwrap();
+    assert!(
+        r.success(),
+        "sandbox script failed: {}",
+        String::from_utf8_lossy(r.stderr.as_deref().unwrap_or_default())
+    );
+    let out = String::from_utf8_lossy(r.stdout.as_deref().unwrap_or_default());
     assert_eq!(
-        lines, sorted,
-        "getdents output should be lexicographically sorted"
+        out.split_whitespace().collect::<Vec<_>>(),
+        ["True", "8", "0"]
+    );
+    assert!(
+        !tmp.path().join("victim").exists(),
+        "rm -rf left the tree behind"
+    );
+}
+
+/// The old getdents gets its own record layout, with the same entries in
+/// the same order as getdents64.
+#[tokio::test]
+#[cfg(target_arch = "x86_64")]
+async fn test_deterministic_dirs_legacy_getdents() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a"), b"").unwrap();
+    std::fs::create_dir(tmp.path().join("d")).unwrap();
+    std::os::unix::fs::symlink("a", tmp.path().join("l")).unwrap();
+
+    let policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read(tmp.path())
+        .deterministic_dirs(true)
+        .build()
+        .unwrap();
+
+    let script = r#"
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def listing(nr, name_offset):
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+    buf = ctypes.create_string_buffer(4096)
+    n = libc.syscall(nr, fd, buf, 4096)
+    assert n > 0, (n, ctypes.get_errno())
+    out, offset = [], 0
+    while offset < n:
+        length = int.from_bytes(buf.raw[offset+16:offset+18], sys.byteorder)
+        assert length >= 24 and offset + length <= n, (offset, length, n)
+        name = buf.raw[offset+name_offset:offset+length].split(b'\0')[0].decode()
+        kind = buf.raw[offset+18] if name_offset == 19 else buf.raw[offset+length-1]
+        out.append((name, kind))
+        offset += length
+    os.close(fd)
+    return out
+legacy = listing(int(sys.argv[2]), 18)
+modern = listing(int(sys.argv[3]), 19)
+assert legacy == modern, (legacy, modern)
+assert dict(legacy) == {'.': 4, '..': 4, 'a': 8, 'd': 4, 'l': 10}, legacy
+"#;
+    let dir = tmp.path().to_str().unwrap();
+    let legacy = libc::SYS_getdents.to_string();
+    let modern = libc::SYS_getdents64.to_string();
+    let r = policy
+        .clone()
+        .run(&["python3", "-c", script, dir, &legacy, &modern])
+        .await
+        .unwrap();
+    assert!(
+        r.success(),
+        "{}",
+        String::from_utf8_lossy(r.stderr.as_deref().unwrap_or_default())
     );
 }
 
@@ -511,4 +620,32 @@ print('OK')
     .unwrap();
     assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
     assert_eq!(result.stdout_str().unwrap_or("").trim(), "OK");
+}
+
+/// Without ASLR every exec maps its vDSO at the same address, so the address
+/// cannot tell a fresh vDSO from a patched one.
+#[tokio::test]
+async fn test_time_start_without_aslr_reaches_every_exec() {
+    let y2k = SystemTime::UNIX_EPOCH + Duration::from_secs(961027200);
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .time_start(y2k)
+        .no_randomize_memory(true)
+        .build()
+        .unwrap();
+    let result = policy
+        .run(&["sh", "-c", "date -u +%Y; date -u +%Y; date -u +%Y"])
+        .await
+        .unwrap();
+    assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+    let years: Vec<&str> = result
+        .stdout_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert_eq!(years, ["2000", "2000", "2000"]);
 }

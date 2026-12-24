@@ -93,12 +93,15 @@ impl HttpRule {
             .split_once(char::is_whitespace)
             .ok_or_else(|| SandboxError::Invalid(format!("invalid http rule: {}", s)))?;
         let rest = rest.trim();
-        if rest.is_empty() {
+        if rest.is_empty() || rest.chars().any(char::is_whitespace) {
             return Err(SandboxError::Invalid(format!("invalid http rule: {}", s)));
         }
 
         let (host, path) = if let Some(pos) = rest.find('/') {
             let (h, p) = rest.split_at(pos);
+            if h.is_empty() {
+                return Err(SandboxError::Invalid(format!("invalid http rule: {}", s)));
+            }
             // Normalize the rule path, but preserve trailing * for glob matching.
             let has_wildcard = p.ends_with('*');
             let mut normalized = normalize_path(p);
@@ -170,29 +173,20 @@ pub fn normalize_path(path: &str) -> String {
 fn normalize_path_and_dir(path: &str) -> (String, bool) {
     // 1. Percent-decode
     let mut decoded = String::with_capacity(path.len());
-    let mut chars = path.bytes();
-    while let Some(b) = chars.next() {
-        if b == b'%' {
-            let hi = chars.next();
-            let lo = chars.next();
-            if let (Some(h), Some(l)) = (hi, lo) {
-                let hex = [h, l];
-                if let Ok(s) = std::str::from_utf8(&hex) {
-                    if let Ok(val) = u8::from_str_radix(s, 16) {
-                        decoded.push(val as char);
-                        continue;
-                    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(s, 16) {
+                    decoded.push(val as char);
+                    i += 3;
+                    continue;
                 }
-                // Malformed percent encoding: keep as-is.
-                decoded.push(b as char);
-                decoded.push(h as char);
-                decoded.push(l as char);
-            } else {
-                decoded.push(b as char);
             }
-        } else {
-            decoded.push(b as char);
         }
+        decoded.push(bytes[i] as char);
+        i += 1;
     }
 
     // 2. Split into segments, resolve . and .., skip empty segments (collapses //)
@@ -581,6 +575,14 @@ mod tests {
     }
 
     #[test]
+    fn normalize_path_truncated_and_preceded_percent() {
+        assert_eq!(normalize_path("/foo%a"), "/foo%a");
+        assert_eq!(normalize_path("/foo%"), "/foo%");
+        assert_eq!(normalize_path("/foo/%%2fbar"), "/foo/%/bar");
+        assert_eq!(normalize_path("/%%61dmin"), "/%admin");
+    }
+
+    #[test]
     fn normalize_path_mixed_bypass_attempts() {
         // Double-encoded traversal
         assert_eq!(normalize_path("/v1/./admin/settings"), "/v1/admin/settings");
@@ -716,6 +718,13 @@ mod tests {
 
         let rule = HttpRule::parse("GET example.com/v1//models").unwrap();
         assert_eq!(rule.path, "/v1/models");
+    }
+
+    #[test]
+    fn parse_rejects_empty_host_and_extra_whitespace() {
+        assert!(HttpRule::parse("GET /v1/*").is_err());
+        assert!(HttpRule::parse("GET /").is_err());
+        assert!(HttpRule::parse("GET example.com /v1/*").is_err());
     }
 
     #[test]

@@ -195,6 +195,24 @@ static int cmd_write(int argc, char **argv) {
     return 0;
 }
 
+/* create UMASK MODE FILE DIR: both made with MODE under UMASK (octal). */
+static int cmd_create(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "create: usage: create <umask> <mode> <file> <dir>\n"); return 1; }
+    mode_t mode = (mode_t)strtoul(argv[1], NULL, 8);
+    umask((mode_t)strtoul(argv[0], NULL, 8));
+    int fd = open(argv[2], O_WRONLY | O_CREAT, mode);
+    if (fd < 0) {
+        fprintf(stderr, "create: %s: %s\n", argv[2], strerror(errno));
+        return 1;
+    }
+    close(fd);
+    if (mkdir(argv[3], mode) < 0) {
+        fprintf(stderr, "create: %s: %s\n", argv[3], strerror(errno));
+        return 1;
+    }
+    return 0;
+}
+
 /* ── rm (unlink) ────────────────────────────────────────────── */
 static int cmd_rm(int argc, char **argv) {
     if (argc < 1) { fprintf(stderr, "rm: missing operand\n"); return 1; }
@@ -979,6 +997,7 @@ static int dispatch(const char *cmd, int argc, char **argv) {
     if (strcmp(cmd, "chmod") == 0)          return cmd_chmod(argc, argv);
     if (strcmp(cmd, "chmod2") == 0)         return cmd_chmod2(argc, argv);
     if (strcmp(cmd, "write") == 0)          return cmd_write(argc, argv);
+    if (strcmp(cmd, "create") == 0)         return cmd_create(argc, argv);
     if (strcmp(cmd, "rm") == 0)             return cmd_rm(argc, argv);
     if (strcmp(cmd, "mv") == 0)             return cmd_mv(argc, argv);
     if (strcmp(cmd, "ln") == 0) {

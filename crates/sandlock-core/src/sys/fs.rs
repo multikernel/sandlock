@@ -14,6 +14,8 @@ const SYS_OPENAT2: libc::c_long = crate::arch::SYS_OPENAT2 as libc::c_long;
 
 /// RESOLVE_IN_ROOT: treat the dirfd as the filesystem root for resolution.
 const RESOLVE_IN_ROOT: u64 = 0x10;
+/// RESOLVE_NO_SYMLINKS: fail with ELOOP at any symlink, the last one included.
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
 /// Kernel `struct open_how` for openat2().
 #[repr(C)]
@@ -27,6 +29,112 @@ fn last_errno(fallback: i32) -> i32 {
     std::io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(fallback)
+}
+
+/// Permissions for a file the supervisor creates on a task's behalf. The
+/// kernel applies the supervisor's umask to it, not the task's, and that one
+/// cannot be changed: it is shared with every thread of the host program.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CreateMode {
+    bits: u32,
+    /// Bits the supervisor's umask takes from the file and the task's does not.
+    stripped: u32,
+}
+
+impl CreateMode {
+    pub(crate) fn for_task(pid: u32, requested: u32) -> Self {
+        let (Some(task), Some(own)) = (read_umask(pid), read_umask(std::process::id())) else {
+            return Self {
+                bits: requested,
+                stripped: 0,
+            };
+        };
+        let bits = requested & !task;
+        Self {
+            bits,
+            stripped: bits & own,
+        }
+    }
+
+    /// openat2 refuses a mode on an open that creates nothing.
+    pub(crate) fn for_open(pid: u32, flags: u64, requested: u64) -> Self {
+        let flags = flags as i32;
+        // O_TMPFILE includes O_DIRECTORY, so it only counts as a full match.
+        if flags & libc::O_CREAT != 0 || flags & libc::O_TMPFILE == libc::O_TMPFILE {
+            Self::for_task(pid, (requested & 0o7777) as u32)
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(crate) fn for_mkdir(pid: u32, requested: u64) -> Self {
+        Self::for_task(pid, (requested & 0o1777) as u32)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exact(bits: u32) -> Self {
+        Self { bits, stripped: 0 }
+    }
+
+    pub(crate) fn bits(self) -> u32 {
+        self.bits
+    }
+
+    /// Give a just created entry the bits back. Best-effort: a failure leaves
+    /// it less accessible than asked for, never more.
+    pub(crate) fn restore_entry(self, root: &Path, rel: &str) {
+        if self.stripped == 0 {
+            return;
+        }
+        if let Ok(fd) = opath_in_root(root, rel, false) {
+            self.restore(fd);
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    fn restore(self, fd: RawFd) {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } < 0 {
+            return;
+        }
+        // Added to what is there: a setgid parent passes its bit on.
+        let mode = (st.st_mode as u32 & 0o7777) | self.stripped;
+        // fchmod refuses an O_PATH descriptor, its /proc link does not.
+        if let Ok(link) = CString::new(format!("/proc/self/fd/{fd}")) {
+            unsafe { libc::chmod(link.as_ptr(), mode as libc::mode_t) };
+        }
+    }
+}
+
+fn read_umask(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let umask = status.lines().find_map(|l| l.strip_prefix("Umask:"))?;
+    u32::from_str_radix(umask.trim(), 8).ok()
+}
+
+/// [`openat2_in_root_with_resolve`] for an open that may create the file.
+pub(crate) fn create_in_root(
+    root: &Path,
+    path: &str,
+    flags: i32,
+    mode: CreateMode,
+    resolve: u64,
+) -> Result<RawFd, i32> {
+    let open = |flags| openat2_in_root_with_resolve(root, path, flags, mode.bits, resolve);
+    if mode.stripped == 0 {
+        return open(flags);
+    }
+    let fd = if flags & libc::O_TMPFILE == libc::O_TMPFILE {
+        open(flags)?
+    } else {
+        // An existing file keeps its mode, and only O_EXCL tells the two apart.
+        match open(flags | libc::O_EXCL) {
+            Err(libc::EEXIST) if flags & libc::O_EXCL == 0 => return open(flags),
+            result => result?,
+        }
+    };
+    mode.restore(fd);
+    Ok(fd)
 }
 
 /// Open a path confined within `root` using `openat2(RESOLVE_IN_ROOT)`.
@@ -158,6 +266,24 @@ pub(crate) fn statat_in_root(root: &Path, path: &str, follow: bool) -> Result<li
     }
 }
 
+/// `lstat` a path within `root` along plain names only: the kernel answers
+/// `ELOOP` at any symlink, so one lookup either finds the entry without a
+/// link on the way or tells the caller to look closer. The caller keeps `..`
+/// out, since `RESOLVE_IN_ROOT` clamps it at `root` instead of refusing it.
+pub(crate) fn lstat_plain_in_root(root: &Path, path: &str) -> Result<libc::stat, i32> {
+    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = openat2_in_root_with_resolve(root, path, flags, 0, RESOLVE_NO_SYMLINKS)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(fd, EMPTY, &mut st, libc::AT_EMPTY_PATH) };
+    let err = last_errno(libc::EIO);
+    unsafe { libc::close(fd) };
+    if rc < 0 {
+        Err(err)
+    } else {
+        Ok(st)
+    }
+}
+
 /// `statx` a path confined within `root`, writing the raw `struct statx` into
 /// `buf` (must be at least `sizeof(struct statx)`, 256 bytes). The child's
 /// `AT_SYMLINK_NOFOLLOW` in `flags` selects follow vs nofollow; other `flags`
@@ -228,7 +354,9 @@ pub(crate) fn utimensat_in_root(
 }
 
 /// Read a symlink's target confined within `root`. Returns the raw target
-/// bytes. `Err(EINVAL)` means the final component is not a symlink.
+/// bytes. `Err(EINVAL)` means the final component exists but is not a
+/// symlink; `Err(ENOENT)` means `root` does not hold the path, which for a
+/// layered caller only says that this layer has nothing to answer.
 pub(crate) fn readlink_in_root(root: &Path, path: &str) -> Result<Vec<u8>, i32> {
     // O_PATH|O_NOFOLLOW opens the link itself; readlinkat with an empty path
     // then reads its target. The parent walk is confined to root.
@@ -236,13 +364,31 @@ pub(crate) fn readlink_in_root(root: &Path, path: &str) -> Result<Vec<u8>, i32> 
     let mut buf = vec![0u8; 4096];
     let n =
         unsafe { libc::readlinkat(fd, EMPTY, buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    let err = last_errno(libc::EIO);
+    // An empty-path readlinkat answers ENOENT for any existing non-symlink
+    // (fs/stat.c prefers -ENOENT once name->name[0] == '\0'), while a named
+    // readlink of the same entry is EINVAL. Callers tell "exists but is not
+    // a symlink" from "absent" by that errno (issue #279), so fstat the
+    // pinned handle and translate.
+    let result = if n >= 0 {
+        buf.truncate(n as usize);
+        Ok(buf)
+    } else {
+        let err = last_errno(libc::EIO);
+        if err == libc::ENOENT {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let non_link = unsafe { libc::fstat(fd, &mut st) } == 0
+                && (st.st_mode & libc::S_IFMT) != libc::S_IFLNK;
+            if non_link {
+                Err(libc::EINVAL)
+            } else {
+                Err(err)
+            }
+        } else {
+            Err(err)
+        }
+    };
     unsafe { libc::close(fd) };
-    if n < 0 {
-        return Err(err);
-    }
-    buf.truncate(n as usize);
-    Ok(buf)
+    result
 }
 
 // ============================================================
@@ -688,6 +834,7 @@ fn encode_fh(
 
 /// The open flags and file offset of `fd` in process `pid`, from
 /// `/proc/<pid>/fdinfo/<fd>`.
+#[cfg(feature = "checkpoint")]
 pub(crate) fn parse_fdinfo(pid: i32, fd: i32) -> std::io::Result<(i32, u64)> {
     let content = std::fs::read_to_string(format!("/proc/{}/fdinfo/{}", pid, fd))?;
     let mut flags = 0i32;

@@ -3,7 +3,7 @@
 //
 // Build the FFI library first, then run from a sandlock checkout:
 //
-//	cargo build --release
+//	make ffi
 //	go run ./go/examples/basic
 package main
 

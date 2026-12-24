@@ -684,15 +684,10 @@ pub(crate) fn build_dispatch_table(
             getdents_nrs.push(getdents);
         }
         for nr in getdents_nrs {
-            let __sup = Arc::clone(ctx);
             table.register(nr, move |cx: &HandlerCtx| {
                 let notif = cx.notif;
-                let sup = Arc::clone(&__sup);
                 let notif_fd = cx.notif_fd;
-                async move {
-                    let processes = Arc::clone(&sup.processes);
-                    crate::procfs::handle_sorted_getdents(&notif, &processes, notif_fd).await
-                }
+                async move { crate::dirents::handle_sorted_getdents(&notif, notif_fd).await }
             });
         }
     }
@@ -772,7 +767,7 @@ pub(crate) fn build_dispatch_table(
     }
 
     // ------------------------------------------------------------------
-    // getsockname — port remap
+    // getsockname, recvfrom, recvmsg — port remap
     // ------------------------------------------------------------------
     if policy.features.port_remap {
         let __sup = Arc::clone(ctx);
@@ -784,6 +779,15 @@ pub(crate) fn build_dispatch_table(
                 crate::port_remap::handle_getsockname(&notif, &sup.network, notif_fd).await
             }
         });
+        for nr in [libc::SYS_recvfrom, libc::SYS_recvmsg] {
+            let __sup = Arc::clone(ctx);
+            table.register(nr, move |cx: &HandlerCtx| {
+                let notif = cx.notif;
+                let sup = Arc::clone(&__sup);
+                let notif_fd = cx.notif_fd;
+                async move { crate::network::handle_recv(&notif, &sup, notif_fd).await }
+            });
+        }
     }
 
     // ------------------------------------------------------------------

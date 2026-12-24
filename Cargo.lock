@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "sandlock-cli"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "sandlock-core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64",
  "bincode",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "sandlock-ffi"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "libc",
  "log",
@@ -1449,11 +1449,11 @@ dependencies = [
 
 [[package]]
 name = "sandlock-fixtures"
-version = "0.9.2"
+version = "0.9.3"
 
 [[package]]
 name = "sandlock-oci"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "clap",

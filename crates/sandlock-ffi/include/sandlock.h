@@ -1044,7 +1044,8 @@ int sandlock_handle_join(sandlock_handle_t *h, uint64_t timeout_ms, sandlock_res
 sandlock_result_t *sandlock_handle_shutdown(sandlock_handle_t *h);
 
 /**
- * Get port mappings as a JSON string (e.g. `{"80":9001,"443":9002}`).
+ * Get virtual-to-real port mappings per protocol as a JSON string
+ * (e.g. `{"tcp":{"80":9001},"udp":{"53":9002}}`).
  * Returns a C string that must be freed with `sandlock_string_free`.
  * Returns null if port_remap is not active or no ports are mapped.
  *

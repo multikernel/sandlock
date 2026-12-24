@@ -461,21 +461,39 @@ fn resolve_location(base: &Uri, location: &str) -> Result<Uri, SandlockError> {
 /// `Bearer realm="...",service="..."` into its scheme and parameters.
 fn parse_challenge(header: &str) -> (String, Vec<(String, String)>) {
     let header = header.trim();
-    let (scheme, rest) = header.split_once(' ').unwrap_or((header, ""));
+    let (scheme, rest) = header
+        .split_once(char::is_whitespace)
+        .unwrap_or((header, ""));
     let mut params = Vec::new();
     let mut chars = rest.chars().peekable();
     loop {
         while matches!(chars.peek(), Some(c) if *c == ',' || c.is_whitespace()) {
             chars.next();
         }
-        let key: String = chars
-            .by_ref()
-            .take_while(|c| *c != '=')
-            .collect::<String>()
-            .trim()
-            .to_string();
+        let mut key = String::new();
+        let mut saw_eq = false;
+        for c in chars.by_ref() {
+            if c == '=' {
+                saw_eq = true;
+                break;
+            }
+            if c == ',' {
+                break;
+            }
+            key.push(c);
+        }
+        let key = key.trim().to_string();
         if key.is_empty() {
-            break;
+            if chars.peek().is_none() {
+                break;
+            }
+            continue;
+        }
+        if !saw_eq {
+            continue;
+        }
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
         }
         let mut value = String::new();
         if chars.peek() == Some(&'"') {
@@ -847,5 +865,23 @@ mod tests {
             "one image and the manifest store, no staging left: {names:?}"
         );
         assert!(names.contains(&"blobs".to_string()));
+    }
+
+    #[test]
+    fn parse_challenge_handles_whitespace_and_ignores_bare_tokens() {
+        let (scheme, params) = parse_challenge(
+            "Bearer\trealm = \"https://auth.example.com/token\", service=\"registry.example.com\", trailing",
+        );
+        assert_eq!(scheme, "Bearer");
+        assert_eq!(
+            params,
+            vec![
+                (
+                    "realm".to_string(),
+                    "https://auth.example.com/token".to_string()
+                ),
+                ("service".to_string(), "registry.example.com".to_string()),
+            ]
+        );
     }
 }

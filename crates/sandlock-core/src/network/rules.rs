@@ -21,8 +21,9 @@ pub struct IpCidr {
 
 impl IpCidr {
     /// Parse `addr` or `addr/prefix`. A bare address becomes a host route
-    /// (`/32` for IPv4, `/128` for IPv6). Hostnames are rejected: the
-    /// address part must parse as a literal IP.
+    /// (`/32` for IPv4, `/128` for IPv6). A v4-mapped IPv6 address or range
+    /// becomes the IPv4 one it names. Hostnames are rejected: the address
+    /// part must parse as a literal IP.
     pub fn parse(s: &str) -> Result<Self, SandboxError> {
         let (addr_str, prefix) = match s.split_once('/') {
             Some((a, p)) => {
@@ -48,6 +49,15 @@ impl IpCidr {
                 if max == 32 { "IPv4" } else { "IPv6" },
                 s
             )));
+        }
+        // Destinations are matched in canonical form, so a rule left as
+        // `::ffff:a.b.c.d` would never match and a deny would fail open.
+        // Under /96 the range also holds addresses that are not v4-mapped.
+        if let (IpAddr::V6(_), v4 @ IpAddr::V4(_), 96..) = (addr, addr.to_canonical(), prefix_len) {
+            return Ok(IpCidr {
+                addr: v4,
+                prefix_len: prefix_len - 96,
+            });
         }
         Ok(IpCidr { addr, prefix_len })
     }
@@ -281,6 +291,14 @@ fn parse_target(s: &str, label: &str, allow_hosts: bool) -> Result<NetTarget, Sa
             if let Ok(cidr) = IpCidr::parse(s) {
                 Ok(NetTarget::Cidr(cidr))
             } else if allow_hosts {
+                if s.chars()
+                    .any(|c| c.is_whitespace() || matches!(c, ':' | '[' | ']'))
+                {
+                    return Err(SandboxError::Invalid(format!(
+                        "{}: invalid hostname `{}`",
+                        label, s
+                    )));
+                }
                 Ok(NetTarget::Host(s.to_string()))
             } else {
                 Err(SandboxError::Invalid(format!(
@@ -1287,6 +1305,27 @@ mod tests {
     }
 
     #[test]
+    fn ipcidr_parse_v4_mapped_is_the_v4_rule() {
+        for (mapped, v4) in [
+            ("::ffff:1.2.3.4", "1.2.3.4"),
+            ("::ffff:1.2.3.4/128", "1.2.3.4"),
+            ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+            ("::ffff:0:0/96", "0.0.0.0/0"),
+        ] {
+            assert_eq!(
+                IpCidr::parse(mapped).unwrap(),
+                IpCidr::parse(v4).unwrap(),
+                "{mapped}"
+            );
+        }
+        // Shorter than /96 also covers addresses that are not v4-mapped.
+        for v6 in ["::ffff:0:0/95", "::/0", "::1", "::1.2.3.4"] {
+            assert!(IpCidr::parse(v6).unwrap().addr.is_ipv6(), "{v6}");
+        }
+        assert!(IpCidr::parse("::ffff:1.2.3.4/129").is_err());
+    }
+
+    #[test]
     fn ipcidr_rejects_hostname() {
         assert!(IpCidr::parse("example.com").is_err());
     }
@@ -1486,5 +1525,21 @@ mod tests {
             unique.len(),
             "duplicate hosts lines: {lines:?}"
         );
+    }
+
+    #[test]
+    fn parse_allow_rejects_invalid_hostname_characters() {
+        for bad in [
+            "example.com:80:443",
+            "foo:bar:80",
+            "bad host:80",
+            "bad host",
+            "example.com]:80",
+        ] {
+            assert!(
+                NetRule::parse_allow(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
     }
 }

@@ -240,7 +240,7 @@ Knobs that pin sources of non-determinism in the child process.
 | ----------------------- | --------------------- | --------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
 | `random_seed`           | `random_seed`         | `int \| None`         | `None`  | Seed for deterministic `getrandom()`. Identical seeds yield identical byte streams.                          |
 | `time_start`            | `time_start`          | `datetime \| str \| None`| `None` | Start time as an RFC 3339 string with an offset, or an aware `datetime`. Time advances at real speed from the given instant. |
-| `deterministic_dirs`    | `deterministic_dirs`  | `bool`                | `False` | Sort `readdir()` entries lexicographically so that `ls`, `glob`, and `os.listdir` return a stable order.     |
+| `deterministic_dirs`    | `deterministic_dirs`  | `bool`                | `False` | Return `readdir()` entries in a fixed order (stable across runs and hosts, not alphabetical) so that `ls -f`, `glob`, and `os.listdir` do not depend on filesystem internals. |
 | `no_randomize_memory`   | `no_randomize_memory` | `bool`                | `False` | Disable ASLR via `personality(ADDR_NO_RANDOMIZE)`.                                                           |
 
 ## `[program]`
@@ -352,7 +352,7 @@ Rule shapes:
 | `net_deny`  | `deny`      | `Sequence[str]`         | `()`    | Outbound endpoint denylist. Targets are literal IP/CIDR values; when combined with `net_allow`, denied destinations win. |
 | `net_allow_bind`   | `allow_bind` | `Sequence[int \| str]`  | `()`    | TCP ports the sandbox may bind/listen on (default-deny allowlist). Each entry is a port or a `"lo-hi"` range; only `"*"` allows binding any port and it cannot be mixed with port entries (a listed `0` authorizes only `bind(0)`). Landlock ABI v4+ (TCP only; UDP `bind()` is not separately gated). When combined with `net_deny_bind`, denied ports win.        |
 | `net_deny_bind`    | `deny_bind`  | `Sequence[int \| str]`  | `()`    | TCP ports the sandbox may NOT bind (default-allow denylist; inverse of `net_allow_bind`). Same port syntax. Enforced on the on-behalf `bind()` path (Landlock `BIND_TCP` is relaxed); when combined with `net_allow_bind`, denied ports win.        |
-| `port_remap` | `port_remap` | `bool`                  | `False` | Enable transparent TCP port virtualization. Each sandbox receives an independent virtual port space; conflicting binds are remapped to unique real ports via `pidfd_getfd`. |
+| `port_remap` | `port_remap` | `bool`                  | `False` | Enable transparent TCP and UDP port virtualization. Each sandbox receives an independent virtual port space; conflicting binds are remapped to unique real ports via `pidfd_getfd`. |
 
 Hostnames are resolved once at sandbox creation and pinned via a
 synthetic `/etc/hosts` that is only injected when at least one rule

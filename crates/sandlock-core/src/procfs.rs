@@ -219,7 +219,12 @@ pub(crate) async fn render_virtual_file(
             let total = processes.len() as u32;
             let last_pid = processes.max_pid().unwrap_or(0);
             let rs = resource.lock().await;
-            generate_loadavg(&rs.load_avg, rs.proc_count, total, last_pid)
+            generate_loadavg(
+                &rs.load_avg,
+                rs.proc_count.max(processes.process_count()),
+                total,
+                last_pid,
+            )
         }
         VirtualFile::Mounts => {
             let (root, mounts, ro, root_ro) = mounts_args();
@@ -1342,161 +1347,6 @@ fn through_task_root_and_cwd(
     path
 }
 
-// ============================================================
-// Deterministic directory listing
-// ============================================================
-
-/// Handle getdents64/getdents for deterministic directory listing.
-///
-/// Reads the directory entries via `/proc/{pid}/fd/{fd}`, sorts them
-/// lexicographically by name, and returns them to the child in sorted order.
-/// This ensures `readdir()`, `ls`, `glob()` etc. produce the same order
-/// regardless of filesystem internals.
-pub(crate) async fn handle_sorted_getdents(
-    notif: &SeccompNotif,
-    processes: &Arc<ProcessIndex>,
-    notif_fd: RawFd,
-) -> NotifAction {
-    let pid = notif.pid;
-    let child_fd = (notif.data.args[0] & 0xFFFF_FFFF) as u32;
-    let buf_addr = notif.data.args[1];
-    let buf_size = (notif.data.args[2] & 0xFFFF_FFFF) as usize;
-
-    let link_path = format!("/proc/{}/fd/{}", pid, child_fd);
-    let dir_path = match std::fs::read_link(&link_path) {
-        Ok(t) => t,
-        Err(_) => return NotifAction::Continue,
-    };
-
-    if net::lookup(&canon_proc_namespace(&dir_path.to_string_lossy())) != net::NetEntry::Outside {
-        return NotifAction::Continue;
-    }
-
-    let entry = match processes.entry_for(pid as i32) {
-        Some(e) => e,
-        None => return NotifAction::Continue,
-    };
-    let cache_key = (child_fd, dir_path.to_string_lossy().into_owned());
-    let mut perproc = entry.1.lock().await;
-
-    // Build and cache sorted entries on first call for this open directory.
-    // Remove an empty cache on EOF so later fd reuse can rebuild entries.
-    if !perproc.procfs_dir_cache.contains_key(&cache_key) {
-        let dir = match std::fs::read_dir(&dir_path) {
-            Ok(d) => d,
-            Err(_) => return NotifAction::Continue,
-        };
-
-        let mut names: Vec<_> = Vec::new();
-        {
-            use std::os::unix::fs::MetadataExt;
-            let dot_ino = std::fs::symlink_metadata(&dir_path)
-                .map(|m| m.ino())
-                .unwrap_or(0);
-            let dotdot_ino = dir_path
-                .parent()
-                .and_then(|p| std::fs::symlink_metadata(p).ok())
-                .map(|m| m.ino())
-                .unwrap_or(dot_ino);
-            names.push((".".to_string(), DT_DIR, dot_ino));
-            names.push(("..".to_string(), DT_DIR, dotdot_ino));
-        }
-
-        names.extend(dir.filter_map(|e| e.ok()).map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let d_type = match e.file_type() {
-                Ok(ft) if ft.is_dir() => DT_DIR,
-                Ok(ft) if ft.is_symlink() => DT_LNK,
-                _ => DT_REG,
-            };
-            let d_ino = {
-                use std::os::linux::fs::MetadataExt;
-                e.metadata().map(|m| m.st_ino()).unwrap_or(0)
-            };
-            (name, d_type, d_ino)
-        }));
-
-        names.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let entries: Vec<Vec<u8>> = names
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (name, d_type, d_ino))| {
-                build_dirent64(*d_ino, (i + 1) as i64, *d_type, name)
-            })
-            .collect();
-
-        perproc.procfs_dir_cache.insert(cache_key.clone(), entries);
-    }
-
-    let entries = match perproc.procfs_dir_cache.get_mut(&cache_key) {
-        Some(e) => e,
-        None => return NotifAction::Continue,
-    };
-
-    // Empty cache = already fully drained on a prior call → return 0 (EOF).
-    if entries.is_empty() {
-        perproc.procfs_dir_cache.remove(&cache_key);
-        return NotifAction::ReturnValue(0);
-    }
-
-    // Pack as many entries as fit into the child's buffer.
-    let mut result = Vec::new();
-    let mut consumed = 0;
-    for entry in entries.iter() {
-        if result.len() + entry.len() > buf_size {
-            break;
-        }
-        result.extend_from_slice(entry);
-        consumed += 1;
-    }
-
-    if consumed > 0 {
-        entries.drain(..consumed);
-    }
-
-    drop(perproc);
-
-    if !result.is_empty() {
-        if write_child_mem(notif_fd, notif.id, pid, buf_addr, &result).is_err() {
-            return NotifAction::Continue;
-        }
-    }
-
-    NotifAction::ReturnValue(result.len() as i64)
-}
-
-// ============================================================
-// dirent64 construction helpers
-// ============================================================
-
-pub(crate) const DT_DIR: u8 = 4;
-pub(crate) const DT_REG: u8 = 8;
-pub(crate) const DT_LNK: u8 = 10;
-
-/// Build a single linux_dirent64 entry.
-/// struct linux_dirent64 { u64 d_ino; s64 d_off; u16 d_reclen; u8 d_type; char d_name[]; }
-/// d_reclen is 8-byte aligned.
-///
-/// Returns `None` if `name` exceeds the Linux NAME_MAX limit (255 bytes) —
-/// such names can't appear in a real dirent stream, and accepting them would
-/// produce a record whose `d_reclen` overflows the u16 field.
-pub(crate) fn build_dirent64(d_ino: u64, d_off: i64, d_type: u8, name: &str) -> Option<Vec<u8>> {
-    const NAME_MAX: usize = 255;
-    let name_bytes = name.as_bytes();
-    if name_bytes.len() > NAME_MAX {
-        return None;
-    }
-    let reclen = ((19 + name_bytes.len() + 1) + 7) & !7; // +1 NUL, align to 8
-    let mut buf = vec![0u8; reclen];
-    buf[0..8].copy_from_slice(&d_ino.to_ne_bytes());
-    buf[8..16].copy_from_slice(&d_off.to_ne_bytes());
-    buf[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
-    buf[18] = d_type;
-    buf[19..19 + name_bytes.len()].copy_from_slice(name_bytes);
-    Some(buf)
-}
-
 fn read_filtered_dirents(
     fd: RawFd,
     syscall: i64,
@@ -2256,32 +2106,6 @@ mod tests {
         let text = String::from_utf8(content).unwrap();
         assert!(text.contains("/ / rw - rootfs rootfs rw"));
         assert_eq!(text.lines().count(), 1);
-    }
-
-    #[test]
-    fn test_build_dirent64() {
-        let entry = build_dirent64(12345, 1, DT_DIR, "1234").unwrap();
-        assert_eq!(entry.len(), 24); // 19 + 5 = 24, already aligned
-        let d_ino = u64::from_ne_bytes(entry[0..8].try_into().unwrap());
-        assert_eq!(d_ino, 12345);
-        let d_reclen = u16::from_ne_bytes(entry[16..18].try_into().unwrap());
-        assert_eq!(d_reclen, 24);
-        assert_eq!(entry[18], DT_DIR);
-        assert_eq!(&entry[19..23], b"1234");
-        assert_eq!(entry[23], 0);
-    }
-
-    #[test]
-    fn test_build_dirent64_alignment() {
-        let entry = build_dirent64(1, 1, DT_REG, "ab").unwrap();
-        // 19 + 3 = 22, padded to 24
-        assert_eq!(entry.len(), 24);
-    }
-
-    #[test]
-    fn test_build_dirent64_rejects_oversize_name() {
-        let name = "x".repeat(256);
-        assert!(build_dirent64(1, 1, DT_REG, &name).is_none());
     }
 
     #[test]

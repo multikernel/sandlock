@@ -301,11 +301,11 @@ def test_sandbox_pid_and_ports_delegate_to_popen_process():
     try:
         assert proc.pid is not None
         assert sandbox.pid == proc.pid
-        assert sandbox.ports() == proc.ports()  # both {} without port_remap
+        assert sandbox.ports() == proc.ports()  # both empty without port_remap
     finally:
         proc.shutdown()
     assert sandbox.pid is None
-    assert sandbox.ports() == {}
+    assert sandbox.ports() == {"tcp": {}, "udp": {}}
 
 
 def test_wait_timeout_zero_does_not_wait_forever():

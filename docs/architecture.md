@@ -59,7 +59,7 @@ The async notification supervisor (tokio) handles intercepted syscalls:
 
 | Syscall | Handler |
 |---|---|
-| `clone/fork/vfork` | Process count enforcement |
+| `clone/fork/vfork` | Process count enforcement (only with `max_processes`, a `policy_fn` or an exec handler; otherwise left to the kernel) |
 | `mmap/munmap/brk/mremap/mprotect` | Memory limit tracking |
 | `connect/sendto/sendmsg` | IP allowlist + on-behalf execution + HTTP ACL redirect |
 | `bind` | On-behalf bind + port remapping |
@@ -70,6 +70,7 @@ The async notification supervisor (tokio) handles intercepted syscalls:
 | `clock_nanosleep/timer_settime` | Timer adjustment for frozen time |
 | `getdents64` | PID filtering, COW directory merging |
 | `getsockname` | Port remap translation |
+| `recvfrom/recvmsg` | Port remap translation of a datagram's source |
 
 ## Control discovery
 

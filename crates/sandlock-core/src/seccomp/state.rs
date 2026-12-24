@@ -24,10 +24,6 @@ pub struct ResourceState {
     pub peak_mem_used: u64,
     /// Maximum allowed anonymous memory (bytes).
     pub max_memory_bytes: u64,
-    /// Whether fork notifications should be held (checkpoint/freeze).
-    pub hold_forks: bool,
-    /// Notification IDs held during a checkpoint freeze.
-    pub held_notif_ids: Vec<u64>,
     /// Exponentially-weighted load average.
     pub load_avg: crate::procfs::LoadAvg,
 }
@@ -42,8 +38,6 @@ impl ResourceState {
             mem_used: 0,
             peak_mem_used: 0,
             max_memory_bytes,
-            hold_forks: false,
-            held_notif_ids: Vec::new(),
             load_avg: crate::procfs::LoadAvg::new(),
         }
     }
@@ -54,13 +48,12 @@ impl ResourceState {
 // ============================================================
 
 /// /proc virtualization runtime state. Per-notification process state
-/// lives in `ProcessIndex`; per-process getdents caches live in
-/// `PerProcessState::procfs_dir_cache`. This struct only holds truly
-/// global virtualization state.
+/// lives in `ProcessIndex`; this struct only holds truly global
+/// virtualization state.
 pub struct ProcfsState {
     pub created_at: std::time::Duration,
-    /// Base address of the last vDSO we patched (0 = not yet patched).
-    pub vdso_patched_addr: u64,
+    /// Tells a patched vDSO from the fresh one an exec maps.
+    pub(crate) vdso_mark: Option<crate::vdso::PatchMark>,
 }
 
 impl ProcfsState {
@@ -69,7 +62,7 @@ impl ProcfsState {
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default(),
-            vdso_patched_addr: 0,
+            vdso_mark: None,
         }
     }
 }
@@ -147,14 +140,6 @@ pub struct PerProcessState {
     /// Credited back to the global total when the address space goes away
     /// (exec replaces it, or the process exits).
     pub mem_charged: u64,
-    /// COW directory dirent cache. Keyed by child's fd; value is
-    /// (host target path, sorted dirent bytes left to return).
-    /// Entries are invalidated when the fd is reused for a different
-    /// directory.
-    pub cow_dir_cache: HashMap<u32, (String, Vec<Vec<u8>>)>,
-    /// /proc directory dirent cache. Keyed by (child fd, target
-    /// path); same drain-on-EOF semantics as cow_dir_cache.
-    pub procfs_dir_cache: HashMap<(u32, String), Vec<Vec<u8>>>,
 }
 
 // ============================================================
@@ -428,6 +413,13 @@ impl ProcessIndex {
             .unwrap_or_default()
     }
 
+    /// Processes seen so far. Unlike `ResourceState::proc_count` this needs
+    /// no fork interception: a process registers on its first notified
+    /// syscall, which the dynamic loader's opens make immediate.
+    pub fn process_count(&self) -> u32 {
+        self.tgids_snapshot().len() as u32
+    }
+
     /// Distinct thread groups in the index. Entries are keyed by the
     /// notifying task's tid, so one group can appear under several keys.
     pub fn tgids_snapshot(&self) -> HashSet<i32> {
@@ -492,7 +484,7 @@ impl Default for ProcessIndex {
 // CowState — copy-on-write filesystem state (global only)
 // ============================================================
 
-/// Global COW state. Per-process COW state (virtual cwd, dir cache)
+/// Global COW state. Per-process COW state (virtual cwd)
 /// lives in `PerProcessState`.
 pub struct CowState {
     /// Seccomp-based COW branch (None if COW disabled).

@@ -286,7 +286,7 @@ pub(super) fn unpack(
                 drain(raw, desc)?;
             }
             Compression::Gzip => {
-                let mut dec = flate2::read::GzDecoder::new(raw);
+                let mut dec = flate2::read::MultiGzDecoder::new(raw);
                 apply_layer(root, &mut dec)?;
                 drain(&mut dec, desc)?;
                 drain(dec.into_inner(), desc)?;
@@ -585,6 +585,24 @@ pub(super) mod tests {
         assert_eq!(cfg.cmd, vec!["/bin/tool"]);
         assert_eq!(cfg.env, vec!["PATH=/bin"]);
         assert_eq!(cfg.working_dir.as_deref(), Some("/srv"));
+    }
+
+    #[test]
+    fn unpacks_all_members_of_a_gzip_layer() {
+        let layout = TestLayout::new();
+        let tar = tar_of(&[("first", b"one"), ("second", b"two")]);
+        // Split at the next tar header, where a short stream looks like a clean EOF.
+        let (a, b) = tar.split_at(1024);
+        let layer = [gzip(a), gzip(b)].concat();
+        let img = layout.image(
+            &[("application/vnd.oci.image.layer.v1.tar+gzip", layer)],
+            serde_json::json!({}),
+        );
+        layout.index(vec![img]);
+
+        let (root, _) = unpack_layout(&layout, None).unwrap();
+        assert_eq!(fs::read(root.path().join("first")).unwrap(), b"one");
+        assert_eq!(fs::read(root.path().join("second")).unwrap(), b"two");
     }
 
     #[test]

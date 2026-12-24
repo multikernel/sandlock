@@ -3,6 +3,7 @@ use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::path::Path;
 
 use super::net::{self, NetEntry};
+use crate::dirents::{build_dirent64, build_legacy_dirent, DT_DIR, DT_REG};
 use crate::seccomp::ctx::SupervisorCtx;
 use crate::seccomp::notif::{
     dup_fd_from_pid, inject_open_result, named_content_memfd, openat2_at, write_child_mem,
@@ -132,7 +133,11 @@ pub(crate) async fn serve_entry(
             if flags_i & libc::O_DIRECTORY != 0 {
                 return NotifAction::Errno(libc::ENOTDIR);
             }
-            let ports = ctx.network.lock().await.port_map.real_to_virtual.clone();
+            let protocol = match file {
+                net::NetFile::Udp | net::NetFile::Udp6 => crate::network::Protocol::Udp,
+                _ => crate::network::Protocol::Tcp,
+            };
+            let ports = ctx.network.lock().await.port_map.real_to_virtual(protocol);
             let content = match net::render(file, &ctx.processes, &ports, &ctx.netlink, &ctx.policy)
             {
                 Ok(content) => content,
@@ -240,24 +245,18 @@ fn directory_records(offset: usize, count: usize, legacy: bool) -> Result<(Vec<u
     let mut data = Vec::new();
     let mut next = offset;
     for (index, name) in names.enumerate().skip(offset) {
-        let kind = if index < 2 {
-            super::DT_DIR
-        } else {
-            super::DT_REG
-        };
+        let kind = if index < 2 { DT_DIR } else { DT_REG };
         let inode = match index {
             0 => 2,
             1 => 1,
             _ => (index + 1) as u64,
         };
-        let mut record =
-            super::build_dirent64(inode, (index + 1) as i64, kind, name).ok_or(libc::EIO)?;
-        if legacy {
-            record[18..].fill(0);
-            record[18..18 + name.len()].copy_from_slice(name.as_bytes());
-            let last = record.len() - 1;
-            record[last] = kind;
-        }
+        let build = if legacy {
+            build_legacy_dirent
+        } else {
+            build_dirent64
+        };
+        let record = build(inode, (index + 1) as i64, kind, name).ok_or(libc::EIO)?;
         if data.len() + record.len() > count {
             if data.is_empty() {
                 return Err(libc::EINVAL);

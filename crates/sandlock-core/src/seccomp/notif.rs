@@ -562,6 +562,35 @@ fn is_denied_with_symlink_resolve(
     false
 }
 
+/// Whether a path argument reaches a denied path through the COW branch's
+/// merged view, which the host-side check in [`is_path_denied_for_notif`]
+/// cannot follow. See [`crate::cow::dispatch::merged_deny_targets`].
+#[cfg(feature = "cow")]
+async fn merged_path_denied(
+    ctx: &Arc<super::ctx::SupervisorCtx>,
+    notif: &SeccompNotif,
+    notif_fd: RawFd,
+) -> bool {
+    let targets =
+        crate::cow::dispatch::merged_deny_targets(notif, &ctx.cow, &ctx.processes, notif_fd).await;
+    if targets.is_empty() {
+        return false;
+    }
+    let pfs = ctx.policy_fn.lock().await;
+    targets
+        .iter()
+        .any(|path| is_denied_with_symlink_resolve(&pfs, path))
+}
+
+#[cfg(not(feature = "cow"))]
+async fn merged_path_denied(
+    _ctx: &Arc<super::ctx::SupervisorCtx>,
+    _notif: &SeccompNotif,
+    _notif_fd: RawFd,
+) -> bool {
+    false
+}
+
 /// `RESOLVE_NO_MAGICLINKS` — forbid `/proc` magic-link redirection during
 /// on-behalf resolution while still following ordinary symlinks the way the
 /// child's own open would.
@@ -790,7 +819,6 @@ pub(crate) struct OpenArgs {
     pub(crate) dirfd: i64,
     pub(crate) path_ptr: u64,
     pub(crate) flags: u64,
-    #[allow(dead_code)]
     pub(crate) mode: u64,
     /// `openat2` `resolve` flags (`RESOLVE_*`); 0 for `open`/`openat`.
     pub(crate) resolve: u64,
@@ -2152,22 +2180,22 @@ fn send_response(fd: RawFd, id: u64, action: NotifAction) -> io::Result<()> {
 // vDSO re-patching after exec
 // ============================================================
 
-/// Re-patch the vDSO if the base address changed (e.g. after exec replaces it).
+/// Patch the vDSO unless it already is, since exec replaces it with a fresh one.
 fn maybe_patch_vdso(pid: i32, procfs: &mut super::state::ProcfsState, policy: &NotifPolicy) {
-    let base = match crate::vdso::find_vdso_base(pid) {
-        Ok(addr) => addr,
-        Err(_) => return,
-    };
-    if base == procfs.vdso_patched_addr {
-        return; // already patched this vDSO
+    if procfs
+        .vdso_mark
+        .as_ref()
+        .is_some_and(|mark| mark.is_present(pid))
+    {
+        return;
     }
     let time_offset = if policy.features.time_start {
         Some(policy.time_offset)
     } else {
         None
     };
-    if crate::vdso::patch(pid, time_offset, policy.features.random_seed).is_ok() {
-        procfs.vdso_patched_addr = base;
+    if let Ok(Some(mark)) = crate::vdso::patch(pid, time_offset, policy.features.random_seed) {
+        procfs.vdso_mark = Some(mark);
     }
 }
 
@@ -3000,9 +3028,10 @@ async fn handle_notification(
         .then(|| OpenRequest::decode(&notif, fd, policy, &ctx.processes))
         .flatten()
         .map(Arc::new);
-    let denied = has_denied
-        && super::filter::fs_denied_path_syscalls().contains(&nr)
-        && is_path_denied_for_notif(&*ctx.policy_fn.lock().await, &notif, fd);
+    let gated = has_denied && super::filter::fs_denied_path_syscalls().contains(&nr);
+    let denied = gated
+        && (is_path_denied_for_notif(&*ctx.policy_fn.lock().await, &notif, fd)
+            || merged_path_denied(ctx, &notif, fd).await);
     // Dispatch runs first so /proc virtualization and the other handlers
     // still win for their paths.
     let mut chain = dispatch_table.chain(notif, fd, open.clone());
@@ -3072,6 +3101,24 @@ async fn decide(
         if resolves {
             let pfs = ctx.policy_fn.lock().await;
             action = on_behalf_open(&notif, open, ctx, &pfs, fd, has_denied).await;
+        }
+    }
+
+    // A handler that opened the file itself hands the child a descriptor the
+    // pre-check only judged by path; the descriptor's identity is what it
+    // actually got, as in the on-behalf open.
+    if has_denied && open.is_some() {
+        let src = match &action {
+            NotifAction::InjectFdSend { srcfd, .. }
+            | NotifAction::InjectFdSendTracked { srcfd, .. } => Some(srcfd.as_raw_fd()),
+            _ => None,
+        };
+        if let Some(src) = src {
+            if let Some(id) = super::state::file_id_of_fd(src) {
+                if ctx.policy_fn.lock().await.is_id_denied(&id) {
+                    action = NotifAction::Errno(libc::EACCES);
+                }
+            }
         }
     }
 
@@ -3995,7 +4042,7 @@ mod tests {
         assert!(matches!(ns.tcp_policy, NetworkPolicy::Unrestricted));
         assert!(matches!(ns.udp_policy, NetworkPolicy::Unrestricted));
         assert!(matches!(ns.icmp_policy, NetworkPolicy::Unrestricted));
-        assert!(ns.port_map.bound_ports.is_empty());
+        assert!(ns.port_map.is_empty());
     }
 
     #[test]
@@ -4011,8 +4058,6 @@ mod tests {
         assert_eq!(rs.mem_used, 0);
         assert_eq!(rs.max_memory_bytes, 1024 * 1024);
         assert_eq!(rs.max_processes, 10);
-        assert!(!rs.hold_forks);
-        assert!(rs.held_notif_ids.is_empty());
     }
 
     #[test]
@@ -4176,6 +4221,34 @@ mod tests {
             deny_all: false,
         };
         assert!(!policy.allows("::ffff:169.254.169.254".parse().unwrap(), 80));
+    }
+
+    #[test]
+    fn rule_in_v4_mapped_form_matches_the_v4_destination() {
+        // Destinations are canonicalized to V4 before matching, so a rule
+        // left in V6 form would never match and a deny would fail open.
+        use crate::network::IpCidr;
+        let rule = || {
+            vec![(
+                IpCidr::parse("::ffff:169.254.169.254").unwrap(),
+                PortAllow::Any,
+            )]
+        };
+        let deny = NetworkPolicy::DenyList {
+            cidrs: rule(),
+            any_ip_ports: HashSet::new(),
+            deny_all: false,
+        };
+        let allow = NetworkPolicy::AllowList {
+            per_ip: HashMap::new(),
+            cidrs: rule(),
+            any_ip_ports: HashSet::new(),
+        };
+        for dest in ["169.254.169.254", "::ffff:169.254.169.254"] {
+            let dest = dest.parse().unwrap();
+            assert!(!deny.allows(dest, 80));
+            assert!(allow.allows(dest, 80));
+        }
     }
 
     #[test]

@@ -117,19 +117,6 @@ pub(crate) async fn classify_destination(
     classify(&effective, approvable.as_ref(), ip, port)
 }
 
-/// [`classify_destination`] for handlers that do not otherwise need the
-/// network state.
-pub(crate) async fn check_ip_destination(
-    ctx: &Arc<SupervisorCtx>,
-    pid: u32,
-    protocol: Protocol,
-    ip: IpAddr,
-    port: Option<u16>,
-) -> Destination {
-    let ns = ctx.network.lock().await;
-    classify_destination(ctx, &ns, pid, protocol, ip, port).await
-}
-
 /// True if `real` (an already-canonical path) is at or under any of `prefixes`,
 /// canonicalizing each prefix so a symlinked grant path still matches. Touches
 /// only the supervisor's own view of the grant paths, never child state.

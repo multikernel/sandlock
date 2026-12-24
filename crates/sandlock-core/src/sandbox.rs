@@ -617,7 +617,7 @@ struct Runtime {
     exec_fd: Option<i32>,
     http_acl_handle: Option<crate::transparent_proxy::HttpAclProxyHandle>,
     #[allow(clippy::type_complexity)]
-    on_bind: Option<Box<dyn Fn(&HashMap<u16, u16>) + Send + Sync>>,
+    on_bind: Option<Box<dyn Fn(&crate::PortMappings) + Send + Sync>>,
     handlers: Vec<(i64, Arc<dyn crate::seccomp::dispatch::Handler>)>,
     ready_w: Option<std::os::fd::OwnedFd>,
     /// The child's exec pipe: EOF after `EXEC_REACHED` alone means it exec'd.
@@ -1265,22 +1265,22 @@ impl Sandbox {
     }
 
     /// Set a callback invoked whenever a port bind is recorded.
-    pub fn set_on_bind(&mut self, cb: impl Fn(&HashMap<u16, u16>) + Send + Sync + 'static) {
+    pub fn set_on_bind(&mut self, cb: impl Fn(&crate::PortMappings) + Send + Sync + 'static) {
         // Ensure runtime exists so we have somewhere to store the callback.
         // In practice, set_on_bind is always called before spawn.
         let _ = self.ensure_runtime();
         self.rt_mut().on_bind = Some(Box::new(cb));
     }
 
-    /// Return the current virtual-to-real port mappings.
-    pub async fn port_mappings(&self) -> HashMap<u16, u16> {
+    /// Return the current virtual-to-real port mappings, per protocol.
+    pub async fn port_mappings(&self) -> crate::PortMappings {
         if let Some(ref rt) = self.runtime {
             if let Some(ref net) = rt.supervisor_network {
                 let ns = net.lock().await;
-                return ns.port_map.virtual_to_real.clone();
+                return ns.port_map.mappings();
             }
         }
-        HashMap::new()
+        crate::PortMappings::default()
     }
 
     /// Return observed resource peaks from the supervisor state.
@@ -1876,7 +1876,10 @@ impl Sandbox {
         self.do_create(&[name], false).await
     }
 
-    /// Freeze the sandbox: hold fork notifications + SIGSTOP the process groups.
+    /// Freeze the sandbox: SIGSTOP the process groups.
+    ///
+    /// A fork in flight cannot slip through: the kernel makes a signal sent
+    /// to a group appear to happen after any fork it overlaps.
     pub(crate) async fn freeze(&self) -> Result<(), crate::error::SandlockError> {
         use crate::error::{SandboxRuntimeError, SandlockError};
         let rt = self
@@ -1885,15 +1888,11 @@ impl Sandbox {
             .ok_or(SandlockError::Runtime(SandboxRuntimeError::NotRunning))?;
         rt.child_pid
             .ok_or(SandlockError::Runtime(SandboxRuntimeError::NotRunning))?;
-        if let Some(ref resource) = rt.supervisor_resource {
-            let mut rs = resource.lock().await;
-            rs.hold_forks = true;
-        }
         let _ = rt.groups.signal(libc::SIGSTOP);
         Ok(())
     }
 
-    /// Thaw the sandbox: release held fork notifications + SIGCONT.
+    /// Thaw the sandbox: SIGCONT the process groups.
     pub(crate) async fn thaw(&self) -> Result<(), crate::error::SandlockError> {
         use crate::error::{SandboxRuntimeError, SandlockError};
         let rt = self
@@ -1902,11 +1901,6 @@ impl Sandbox {
             .ok_or(SandlockError::Runtime(SandboxRuntimeError::NotRunning))?;
         rt.child_pid
             .ok_or(SandlockError::Runtime(SandboxRuntimeError::NotRunning))?;
-        if let Some(ref resource) = rt.supervisor_resource {
-            let mut rs = resource.lock().await;
-            rs.hold_forks = false;
-            rs.held_notif_ids.clear();
-        }
         let _ = rt.groups.signal(libc::SIGCONT);
         Ok(())
     }
@@ -3037,13 +3031,14 @@ impl Sandbox {
             }
 
             let la_resource = Arc::clone(&res_state);
+            let la_processes = Arc::clone(&processes);
             self.rt_mut().loadavg_handle = Some(tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(5));
                 interval.tick().await;
                 loop {
                     interval.tick().await;
                     let mut rs = la_resource.lock().await;
-                    let running = rs.proc_count;
+                    let running = rs.proc_count.max(la_processes.process_count());
                     rs.load_avg.sample(running);
                 }
             }));
