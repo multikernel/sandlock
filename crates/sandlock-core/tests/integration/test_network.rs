@@ -1916,6 +1916,106 @@ async fn test_combined_wildcard_allow_with_deny_carve_out() {
     );
 }
 
+/// Linux connects to loopback when the destination is unspecified, so a
+/// loopback deny must cover `0.0.0.0`, `::` and `::ffff:0.0.0.0`, for connect
+/// and for unconnected sends. Without the deny they still reach the listener.
+#[tokio::test]
+async fn test_unspecified_destination_is_checked_as_loopback() {
+    let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let v6 = TcpListener::bind("[::1]:0").unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let out = temp_file("unspecified-destination");
+
+    let script = format!(
+        concat!(
+            "import socket\n",
+            "from socket import AF_INET, AF_INET6, SOCK_DGRAM, SOCK_STREAM\n",
+            "def probe(family, kind, op):\n",
+            "  s = socket.socket(family, kind); s.settimeout(3)\n",
+            "  try:\n",
+            "    op(s); return 'OK'\n",
+            "  except OSError as e: return 'ERR%d' % e.errno\n",
+            "  finally: s.close()\n",
+            "udp = ('0.0.0.0', {udp})\n",
+            "open('{out}', 'w').write(' '.join([\n",
+            "  probe(AF_INET, SOCK_STREAM, lambda s: s.connect(('0.0.0.0', {v4}))),\n",
+            "  probe(AF_INET6, SOCK_STREAM, lambda s: s.connect(('::', {v6}))),\n",
+            "  probe(AF_INET6, SOCK_STREAM, lambda s: s.connect(('::ffff:0.0.0.0', {v4}))),\n",
+            "  probe(AF_INET, SOCK_DGRAM, lambda s: s.sendto(b'x', udp)),\n",
+            "  probe(AF_INET, SOCK_DGRAM, lambda s: s.sendmsg([b'x'], [], 0, udp)),\n",
+            "]))\n",
+        ),
+        out = out.display(),
+        v4 = v4.local_addr().unwrap().port(),
+        v6 = v6.local_addr().unwrap().port(),
+        udp = udp.local_addr().unwrap().port(),
+    );
+
+    let cases: [(&[&str], &str); 2] = [
+        (
+            &["127.0.0.0/8", "::1"],
+            "ERR111 ERR111 ERR111 ERR111 ERR111",
+        ),
+        (&["10.0.0.0/8"], "OK OK OK OK OK"),
+    ];
+    for (deny, expected) in cases {
+        let mut policy = base_policy();
+        for rule in deny {
+            policy = policy.net_deny(*rule);
+        }
+        let result = policy
+            .build()
+            .unwrap()
+            .run_interactive(&["python3", "-c", &script])
+            .await
+            .unwrap();
+        assert!(result.success(), "exit={:?}", result.code());
+        let got = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(got, expected, "net_deny {deny:?}");
+    }
+}
+
+/// A socket bound to a denied address must not reach it through `0.0.0.0`:
+/// the kernel would connect to the socket's own source address.
+#[tokio::test]
+async fn test_unspecified_destination_ignores_the_bound_source() {
+    let listener = TcpListener::bind("127.0.0.2:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let out = temp_file("unspecified-bound-source");
+
+    let script = format!(
+        concat!(
+            "import socket\n",
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(3)\n",
+            "s.bind(('127.0.0.2', 0))\n",
+            "try:\n",
+            "  s.connect(('0.0.0.0', {port})); got = 'OK'\n",
+            "except OSError as e: got = 'ERR%d' % e.errno\n",
+            "open('{out}', 'w').write(got)\n",
+        ),
+        out = out.display(),
+        port = port,
+    );
+    let result = base_policy()
+        .net_allow_bind("*")
+        .net_deny("127.0.0.2")
+        .build()
+        .unwrap()
+        .run_interactive(&["python3", "-c", &script])
+        .await
+        .unwrap();
+    assert!(result.success(), "exit={:?}", result.code());
+    let got = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_file(&out);
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "the denied listener was reached"
+    );
+    assert_eq!(got, "ERR111", "connect goes to 127.0.0.1, not the source");
+}
+
 /// Unrestricted allow (`net_allow("*")` resolves per-protocol to
 /// `NetworkPolicy::Unrestricted`) with a static deny carve-out. Two live
 /// loopback listeners prove both directions: the non-denied destination
