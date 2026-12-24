@@ -60,7 +60,7 @@ pub(super) async fn sendto_on_behalf(
 
     // 1. Copy sockaddr from child memory (small: 16-28 bytes)
     let addr_bytes =
-        match super::read_sockaddr(notif_fd, notif.id, notif.pid, addr_ptr, addr_len as usize) {
+        match super::read_destination(notif_fd, notif.id, notif.pid, addr_ptr, addr_len as usize) {
             Ok(b) => b,
             Err(e) => return NotifAction::Errno(e),
         };
@@ -308,7 +308,7 @@ fn prescan_msghdr(notif: &SeccompNotif, notif_fd: RawFd, msghdr_ptr: u64) -> Pre
     if hdr.connected() {
         return PrescanResult::ContinueWholeCall;
     }
-    let addr_bytes = match super::read_sockaddr(
+    let addr_bytes = match super::read_destination(
         notif_fd,
         notif.id,
         notif.pid,
@@ -367,7 +367,7 @@ async fn send_msghdr_on_behalf(
     let addr_bytes = if connected {
         Vec::new()
     } else {
-        match super::read_sockaddr(
+        match super::read_destination(
             notif_fd,
             notif.id,
             notif.pid,

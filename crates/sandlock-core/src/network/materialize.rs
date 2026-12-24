@@ -96,6 +96,26 @@ pub(crate) fn set_port_in_sockaddr(bytes: &mut [u8], port: u16) {
     }
 }
 
+/// Rewrite an unspecified destination (`0.0.0.0`, `::` or `::ffff:0.0.0.0`) to
+/// the loopback address of the same family. Other addresses are left alone.
+///
+/// Left to the kernel, the destination depends on the socket: a bound socket
+/// reaches its own source address instead of loopback. The explicit address
+/// removes that, so the policy cannot be checked against the wrong one.
+pub(crate) fn unspecified_to_loopback(bytes: &mut [u8]) {
+    let unspecified = parse_ip_from_sockaddr(bytes).is_some_and(|ip| ip.is_unspecified());
+    if !unspecified {
+        return;
+    }
+    if !sockaddr_is_ipv6(bytes) {
+        bytes[4..8].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    } else if bytes[8..24] == Ipv6Addr::UNSPECIFIED.octets() {
+        bytes[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+    } else {
+        bytes[20..24].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    }
+}
+
 /// Rewrite the `SCM_RIGHTS` file descriptors in a copied control buffer from
 /// the child's fd numbers to supervisor fd numbers, rejecting identity cmsgs.
 ///
@@ -452,6 +472,43 @@ pub(crate) fn v4_sockaddr(ip: [u8; 4], port: u16) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn v6_sockaddr(ip: &str) -> Vec<u8> {
+        let mut bytes = vec![0u8; std::mem::size_of::<libc::sockaddr_in6>()];
+        bytes[..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+        bytes[2..4].copy_from_slice(&443u16.to_be_bytes());
+        bytes[8..24].copy_from_slice(&ip.parse::<Ipv6Addr>().unwrap().octets());
+        bytes
+    }
+
+    #[test]
+    fn unspecified_destination_becomes_loopback_of_its_family() {
+        let mut v4 = v4_sockaddr([0, 0, 0, 0], 443);
+        unspecified_to_loopback(&mut v4);
+        assert_eq!(v4, v4_sockaddr([127, 0, 0, 1], 443));
+
+        for (from, to) in [("::", "::1"), ("::ffff:0.0.0.0", "::ffff:127.0.0.1")] {
+            let mut v6 = v6_sockaddr(from);
+            unspecified_to_loopback(&mut v6);
+            assert_eq!(v6, v6_sockaddr(to), "{from}");
+        }
+    }
+
+    #[test]
+    fn other_destinations_are_not_rewritten() {
+        for bytes in [
+            v4_sockaddr([0, 0, 0, 1], 443),
+            v4_sockaddr([10, 0, 0, 1], 443),
+            v6_sockaddr("::2"),
+            v6_sockaddr("::ffff:10.0.0.1"),
+            vec![0u8; 16], // AF_UNSPEC: a connect() that disconnects
+            vec![],
+        ] {
+            let mut rewritten = bytes.clone();
+            unspecified_to_loopback(&mut rewritten);
+            assert_eq!(rewritten, bytes);
+        }
+    }
 
     #[test]
     fn parse_port_ipv4() {

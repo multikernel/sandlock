@@ -80,6 +80,10 @@ deny always wins an overlap:
 --net-allow ':443' --net-deny 10.0.0.0/8   # allow HTTPS generally, except the denied CIDR
 ```
 
+**Unspecified destinations.** Linux sends a connect to `0.0.0.0` or `::`
+to loopback. Sandlock rewrites that destination to `127.0.0.1` or `::1`
+before the check, so rules for loopback cover it.
+
 **Resolution.** Only hostname targets touch DNS: they are resolved once
 at sandbox start and pinned in a synthetic `/etc/hosts` (across all
 protocols). IP and CIDR targets are matched by containment directly, so
