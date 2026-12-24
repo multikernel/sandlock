@@ -20,7 +20,7 @@ use crate::credential::InjectRule;
 use crate::http::{http_acl_check, HttpEnd, HttpRule};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub(crate) type OrigDestMap = Arc<std::sync::RwLock<HashMap<SocketAddr, IpAddr>>>;
+pub(crate) type OrigDestMap = Arc<std::sync::RwLock<HashMap<SocketAddr, (IpAddr, u16)>>>;
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -55,30 +55,65 @@ fn first_cleartext_warn(scheme: &str, seen: &AtomicBool) -> bool {
     scheme == "http" && !seen.swap(true, Ordering::Relaxed)
 }
 
+fn default_port(scheme: &str) -> u16 {
+    if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    }
+}
+
+fn format_upstream_authority(host: &str, port: u16, scheme: &str) -> String {
+    let host_fmt = if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default_port(scheme) {
+        host_fmt
+    } else {
+        format!("{host_fmt}:{port}")
+    }
+}
+
 /// The single upstream authority for a request, or `Err` if it is missing,
 /// malformed, or ambiguous.
 ///
 /// Both the absolute-form URI authority and the `Host` header are parsed as an
 /// [`Authority`] (not split on the first `:`, which mis-handles userinfo and
-/// IPv6). Userinfo (`user@host`) is rejected because its `@` lets the real host
-/// diverge from a naive `split(':')` view; when both a URI authority and a Host
-/// header are present their hosts must agree. The returned authority — never the
-/// raw Host header — drives `verify_host`, the ACL, the credential match, AND the
-/// outbound request, so the host a credential is matched for is exactly the host
-/// it is sent to. Split out so it is unit-tested without a live `Incoming` body.
+/// IPv6). Userinfo (`user@host`) and duplicate `Host` headers are rejected,
+/// and when an explicit URI scheme/authority and `Host` header are present,
+/// their scheme, host, and effective port must all agree. The returned
+/// authority — never the raw Host header — drives `verify_host`, the ACL, the
+/// credential match, AND the outbound request, so the host a credential is
+/// matched for is exactly the host it is sent to. Split out so it is
+/// unit-tested without a live `Incoming` body.
 fn request_authority(
     uri: &hyper::Uri,
     headers: &hyper::HeaderMap,
+    scheme: &str,
 ) -> Result<hyper::http::uri::Authority, ()> {
     use hyper::http::uri::Authority;
 
-    let hdr_auth: Option<Authority> = match headers.get("host") {
-        Some(v) => Some(
-            v.to_str()
-                .map_err(|_| ())?
-                .parse::<Authority>()
-                .map_err(|_| ())?,
-        ),
+    if let Some(uri_scheme) = uri.scheme_str() {
+        if !uri_scheme.eq_ignore_ascii_case(scheme) {
+            return Err(());
+        }
+    }
+
+    let mut host_values = headers.get_all("host").iter();
+    let hdr_auth: Option<Authority> = match host_values.next() {
+        Some(v) => {
+            if host_values.next().is_some() {
+                return Err(());
+            }
+            Some(
+                v.to_str()
+                    .map_err(|_| ())?
+                    .parse::<Authority>()
+                    .map_err(|_| ())?,
+            )
+        }
         None => None,
     };
     let uri_auth: Option<Authority> = uri.authority().cloned();
@@ -89,7 +124,14 @@ fn request_authority(
     }
 
     match (uri_auth, hdr_auth) {
-        (Some(u), Some(h)) if u.host().eq_ignore_ascii_case(h.host()) => Ok(u),
+        (Some(u), Some(h)) if u.host().eq_ignore_ascii_case(h.host()) => {
+            let u_port = u.port_u16().unwrap_or_else(|| default_port(scheme));
+            let h_port = h.port_u16().unwrap_or_else(|| default_port(scheme));
+            if u_port != h_port {
+                return Err(());
+            }
+            Ok(u)
+        }
         (Some(_), Some(_)) => Err(()), // split host: URI authority vs Host header
         (Some(u), None) => Ok(u),
         (None, Some(h)) => Ok(h),
@@ -141,29 +183,40 @@ impl AclService {
         Some(ips)
     }
 
-    async fn verify_host(&self, client_addr: &SocketAddr, claimed_host: &str) -> bool {
-        let orig_ip = {
-            let map = self.orig_dest.read().unwrap_or_else(|e| e.into_inner());
-            map.get(client_addr).copied()
-        };
-        let orig_ip = match orig_ip {
-            Some(ip) => ip,
-            None => return true,
-        };
-        if let Ok(ip) = claimed_host.parse::<IpAddr>() {
-            return ip == orig_ip;
+    async fn verify_host(
+        &self,
+        orig_dest: Option<(IpAddr, u16)>,
+        claimed_host: &str,
+        claimed_port: u16,
+    ) -> Result<u16, ()> {
+        let (orig_ip, orig_port) = orig_dest.ok_or(())?;
+        if claimed_port != orig_port {
+            return Err(());
         }
-        match self.resolve_cached(claimed_host).await {
-            Some(ips) => ips.iter().any(|ip| *ip == orig_ip),
-            None => false,
+        let bare_host = claimed_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(claimed_host);
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
+            return if ip == orig_ip {
+                Ok(orig_port)
+            } else {
+                Err(())
+            };
+        }
+        match self.resolve_cached(bare_host).await {
+            Some(ips) if ips.iter().any(|ip| *ip == orig_ip) => Ok(orig_port),
+            _ => Err(()),
         }
     }
 
     /// Handle one request. `scheme` is "https" for the MITM path, "http" for plaintext.
+    /// `orig_dest` is bound once per accepted TCP connection so HTTP/1.1 keep-alive
+    /// requests share the verified destination and unmapped connections fail closed.
     pub(crate) async fn handle(
         &self,
-        client_addr: SocketAddr,
         scheme: &str,
+        orig_dest: Option<(IpAddr, u16)>,
         req: Request<hyper::body::Incoming>,
     ) -> Response<BoxBody<Bytes, BoxError>> {
         let method = req.method().as_str().to_string();
@@ -174,12 +227,9 @@ impl AclService {
         // matched for is exactly the host it is forwarded to. This closes the
         // split-host exfiltration where a child sends an allowed URI/Host but
         // smuggles a different forward host (e.g. via userinfo `a:b@attacker`).
-        let authority = match request_authority(req.uri(), req.headers()) {
+        let authority = match request_authority(req.uri(), req.headers(), scheme) {
             Ok(a) => a,
             Err(()) => {
-                if let Ok(mut m) = self.orig_dest.write() {
-                    m.remove(&client_addr);
-                }
                 return text_response(
                     StatusCode::FORBIDDEN,
                     "Blocked by sandlock: missing, malformed, or mismatched request host",
@@ -187,20 +237,18 @@ impl AclService {
             }
         };
         let host = authority.host().to_string();
+        let claimed_port = authority.port_u16().unwrap_or_else(|| default_port(scheme));
         let path = req.uri().path().to_string();
 
-        if !self.verify_host(&client_addr, &host).await {
-            if let Ok(mut m) = self.orig_dest.write() {
-                m.remove(&client_addr);
+        let verified_port = match self.verify_host(orig_dest, &host, claimed_port).await {
+            Ok(port) => port,
+            Err(()) => {
+                return text_response(
+                    StatusCode::FORBIDDEN,
+                    "Blocked by sandlock: Host header does not match connection destination",
+                );
             }
-            return text_response(
-                StatusCode::FORBIDDEN,
-                "Blocked by sandlock: Host header does not match connection destination",
-            );
-        }
-        if let Ok(mut m) = self.orig_dest.write() {
-            m.remove(&client_addr);
-        }
+        };
 
         let allowed = http_acl_check(&self.allow, &self.deny, &method, &host, &path);
 
@@ -256,7 +304,8 @@ impl AclService {
             .map(|p| p.as_str())
             .unwrap_or("/")
             .to_string();
-        parts.uri = match format!("{scheme}://{authority}{pq}").parse() {
+        let upstream_authority = format_upstream_authority(&host, verified_port, scheme);
+        parts.uri = match format!("{scheme}://{upstream_authority}{pq}").parse() {
             Ok(u) => u,
             Err(_) => {
                 set_outcome(&mut end, HttpEnd::Error);
@@ -378,7 +427,7 @@ fn text_response(status: StatusCode, msg: &str) -> Response<BoxBody<Bytes, BoxEr
 
 #[cfg(test)]
 mod tests {
-    use super::{first_cleartext_warn, request_authority};
+    use super::{first_cleartext_warn, format_upstream_authority, request_authority};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -394,13 +443,17 @@ mod tests {
         assert!(first_cleartext_warn("http", &fresh));
     }
 
-    fn authority_of(uri: &str, host: Option<&str>) -> Result<String, ()> {
+    fn authority_of_scheme(uri: &str, host: Option<&str>, scheme: &str) -> Result<String, ()> {
         let uri: hyper::Uri = uri.parse().unwrap();
         let mut headers = hyper::HeaderMap::new();
         if let Some(h) = host {
             headers.insert("host", h.parse().unwrap());
         }
-        request_authority(&uri, &headers).map(|a| a.to_string())
+        request_authority(&uri, &headers, scheme).map(|a| a.to_string())
+    }
+
+    fn authority_of(uri: &str, host: Option<&str>) -> Result<String, ()> {
+        authority_of_scheme(uri, host, "http")
     }
 
     #[test]
@@ -437,5 +490,96 @@ mod tests {
 
         // A request with no host at all is rejected (fail closed).
         assert!(authority_of("/v1", None).is_err());
+    }
+
+    #[test]
+    fn request_authority_enforces_port_and_scheme_agreement() {
+        assert_eq!(
+            authority_of_scheme(
+                "http://allowed.example:8080/v1",
+                Some("allowed.example:8080"),
+                "http"
+            )
+            .unwrap(),
+            "allowed.example:8080"
+        );
+        assert_eq!(
+            authority_of_scheme(
+                "http://allowed.example/v1",
+                Some("allowed.example:80"),
+                "http"
+            )
+            .unwrap(),
+            "allowed.example"
+        );
+        assert_eq!(
+            authority_of_scheme(
+                "https://allowed.example/v1",
+                Some("allowed.example:443"),
+                "https"
+            )
+            .unwrap(),
+            "allowed.example"
+        );
+
+        assert!(authority_of_scheme(
+            "http://allowed.example:8080/v1",
+            Some("allowed.example:9090"),
+            "http"
+        )
+        .is_err());
+        assert!(authority_of_scheme(
+            "http://allowed.example:8080/v1",
+            Some("allowed.example"),
+            "http"
+        )
+        .is_err());
+        assert!(authority_of_scheme(
+            "http://allowed.example/v1",
+            Some("allowed.example:8080"),
+            "http"
+        )
+        .is_err());
+        assert!(authority_of_scheme(
+            "https://allowed.example/v1",
+            Some("allowed.example:443"),
+            "http"
+        )
+        .is_err());
+
+        let uri: hyper::Uri = "/v1".parse().unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        headers.append("host", "allowed.example".parse().unwrap());
+        headers.append("host", "allowed.example:8080".parse().unwrap());
+        assert!(request_authority(&uri, &headers, "http").is_err());
+    }
+
+    #[test]
+    fn format_upstream_authority_handles_ports_and_ipv6() {
+        assert_eq!(
+            format_upstream_authority("example.com", 80, "http"),
+            "example.com"
+        );
+        assert_eq!(
+            format_upstream_authority("example.com", 8080, "http"),
+            "example.com:8080"
+        );
+        assert_eq!(
+            format_upstream_authority("example.com", 443, "https"),
+            "example.com"
+        );
+        assert_eq!(
+            format_upstream_authority("example.com", 8443, "https"),
+            "example.com:8443"
+        );
+        assert_eq!(
+            format_upstream_authority("[::1]", 18080, "http"),
+            "[::1]:18080"
+        );
+        assert_eq!(format_upstream_authority("[::1]", 80, "http"), "[::1]");
+        assert_eq!(
+            format_upstream_authority("::1", 18080, "http"),
+            "[::1]:18080"
+        );
     }
 }
