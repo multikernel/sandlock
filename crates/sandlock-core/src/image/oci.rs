@@ -33,6 +33,8 @@ pub(super) struct Descriptor {
 struct Platform {
     architecture: String,
     os: String,
+    #[serde(default)]
+    variant: Option<String>,
 }
 
 /// An index or a manifest: registries and layouts do not always label
@@ -228,22 +230,40 @@ pub(super) fn pick_platform(candidates: Vec<Descriptor>) -> Result<Descriptor, S
     let offered: Vec<String> = candidates
         .iter()
         .filter_map(|d| {
-            d.platform
-                .as_ref()
-                .map(|p| format!("{}/{}", p.os, p.architecture))
+            d.platform.as_ref().map(|p| match p.variant.as_deref() {
+                Some(variant) if !variant.is_empty() => {
+                    format!("{}/{}/{variant}", p.os, p.architecture)
+                }
+                _ => format!("{}/{}", p.os, p.architecture),
+            })
         })
         .collect();
-    let mut fitting = candidates.into_iter().filter(fits);
-    match (fitting.next(), fitting.next()) {
-        (Some(d), None) => Ok(d),
-        (Some(_), Some(_)) => Err(oci_error(
-            "several images fit this host; select one with :<tag>".into(),
-        )),
-        (None, _) if offered.is_empty() => Err(oci_error("index lists no images".into())),
-        (None, _) => Err(oci_error(format!(
+    let fitting: Vec<Descriptor> = candidates.into_iter().filter(fits).collect();
+    match fitting.len() {
+        1 => Ok(fitting.into_iter().next().expect("one fitting image")),
+        0 if offered.is_empty() => Err(oci_error("index lists no images".into())),
+        0 => Err(oci_error(format!(
             "no linux/{arch} image (offered: {})",
             offered.join(", ")
         ))),
+        _ => {
+            // The same architecture can appear more than once, with a
+            // variant such as v3. The entry with no variant is the one
+            // that runs on every CPU of that architecture.
+            let mut generic = fitting.into_iter().filter(|d| {
+                d.platform
+                    .as_ref()
+                    .and_then(|p| p.variant.as_deref())
+                    .unwrap_or("")
+                    .is_empty()
+            });
+            match (generic.next(), generic.next()) {
+                (Some(d), None) => Ok(d),
+                _ => Err(oci_error(
+                    "several images fit this host; select one with :<tag>".into(),
+                )),
+            }
+        }
     }
 }
 
@@ -641,6 +661,37 @@ pub(super) mod tests {
         let (root, _) = unpack_layout(&layout, None).unwrap();
         assert!(root.path().join("host").exists());
         assert!(!root.path().join("other").exists());
+    }
+
+    #[test]
+    fn index_with_arch_variants_selects_the_generic_image() {
+        // Registries publish the same architecture more than once, for
+        // example linux/amd64 beside linux/amd64/v3. Variant was ignored, so
+        // both entries looked like a fit and the pull failed.
+        let layout = TestLayout::new();
+        let cfg = serde_json::json!({"config": {}});
+        let generic = layout.image(
+            &[(
+                "application/vnd.oci.image.layer.v1.tar",
+                tar_of(&[("generic", b"")]),
+            )],
+            cfg.clone(),
+        );
+        let tuned = layout.image(
+            &[(
+                "application/vnd.oci.image.layer.v1.tar",
+                tar_of(&[("tuned", b"")]),
+            )],
+            cfg,
+        );
+        let generic = with_platform(generic, host_arch());
+        let mut tuned = with_platform(tuned, host_arch());
+        tuned["platform"]["variant"] = serde_json::json!("v3");
+        layout.index(vec![generic, tuned]);
+
+        let (root, _) = unpack_layout(&layout, None).unwrap();
+        assert!(root.path().join("generic").exists());
+        assert!(!root.path().join("tuned").exists());
     }
 
     #[test]
