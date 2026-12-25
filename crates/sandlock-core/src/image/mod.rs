@@ -144,7 +144,13 @@ impl Source {
 
 /// `path[:tag]`, where a trailing `:x` only counts as a tag if `x` could
 /// not be part of a path.
+///
+/// A layout path may itself contain a colon. If that full path exists, it
+/// is the image, and nothing after the last colon is a tag.
 fn split_tag(rest: &str) -> (PathBuf, Option<String>) {
+    if Path::new(rest).exists() {
+        return (rest.into(), None);
+    }
     match rest.rsplit_once(':') {
         Some((path, tag)) if !tag.is_empty() && !tag.contains('/') => {
             (path.into(), Some(tag.to_string()))
@@ -350,6 +356,19 @@ mod tests {
             dir("/srv/img", Some("v1"))
         );
         assert_eq!(Source::parse("oci:rel/img").unwrap(), dir("rel/img", None));
+        // A layout directory may contain a colon. The suffix is a tag only
+        // when the full path is not itself the layout.
+        let colon_dir = tempfile::tempdir().unwrap();
+        let layout = colon_dir.path().join("img:layout");
+        std::fs::create_dir(&layout).unwrap();
+        assert_eq!(
+            Source::parse(&format!("oci:{}", layout.display())).unwrap(),
+            dir(layout.to_str().unwrap(), None)
+        );
+        assert_eq!(
+            Source::parse(&format!("oci:{}:v1", layout.display())).unwrap(),
+            dir(layout.to_str().unwrap(), Some("v1"))
+        );
         assert_eq!(
             Source::parse("oci-archive:/tmp/x.tar:latest").unwrap(),
             Source::OciArchive {
