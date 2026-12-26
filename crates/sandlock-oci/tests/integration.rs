@@ -958,3 +958,34 @@ async fn oci_stop_collapses_process_group() {
         sample_a, sample_b
     );
 }
+
+#[test]
+fn oci_delete_rejects_id_that_escapes_state_root() {
+    // delete ../victim used to resolve outside --root and remove that directory.
+    let parent = tempdir().unwrap();
+    let root = parent.path().join("root");
+    let victim = parent.path().join("victim");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("marker"), "keep").unwrap();
+    fs::write(
+        victim.join("state.json"),
+        r#"{"ociVersion":"1.0.2","id":"../victim","status":"stopped","pid":0,"bundle":"/tmp","created":1}"#,
+    )
+    .unwrap();
+
+    let out = Command::new(oci_bin())
+        .args(["--root", root.to_str().unwrap(), "delete", "../victim"])
+        .output()
+        .expect("failed to run sandlock-oci");
+
+    assert!(
+        !out.status.success(),
+        "delete with a path id should fail, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        victim.join("marker").exists(),
+        "delete must not remove a directory outside the state root"
+    );
+}
