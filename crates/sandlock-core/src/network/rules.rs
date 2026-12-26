@@ -203,9 +203,16 @@ impl NetRule {
                     label, spec
                 )));
             }
+            // An IPv6 literal is often written in brackets even when no
+            // port follows. `[::1]` is the address `::1`, not a port.
+            let target = rest
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .filter(|inner| !inner.is_empty())
+                .unwrap_or(rest);
             // Reject an explicit port. IPv6 literals/CIDRs also contain
             // `:`, so only flag a `:` that isn't part of a valid IP/CIDR.
-            if rest != "*" && IpCidr::parse(rest).is_err() && rest.contains(':') {
+            if target != "*" && IpCidr::parse(target).is_err() && target.contains(':') {
                 return Err(SandboxError::Invalid(format!(
                     "{}: icmp rule takes no port, got `{}`",
                     label, spec
@@ -213,7 +220,7 @@ impl NetRule {
             }
             return Ok(vec![NetRule {
                 protocol: Protocol::Icmp,
-                target: parse_target(rest, label, allow_hosts)?,
+                target: parse_target(target, label, allow_hosts)?,
                 ports: Vec::new(),
                 all_ports: true,
             }]);
@@ -940,6 +947,18 @@ mod tests {
         // explicitly so users can't write a rule that doesn't do what
         // they think.
         let err = NetRule::parse_allow("icmp://github.com:80").unwrap_err();
+        assert!(format!("{}", err).contains("icmp rule takes no port"));
+    }
+
+    #[test]
+    fn netallow_icmp_accepts_bracketed_ipv6() {
+        // ICMP has no port, but an IPv6 literal is often written in
+        // brackets. `[::1]` is the same address as `::1`, not a port.
+        let lo: std::net::IpAddr = "::1".parse().unwrap();
+        let r = allow_one("icmp://[::1]");
+        assert_eq!(r.protocol, Protocol::Icmp);
+        assert!(matches!(&r.target, NetTarget::Cidr(c) if c.addr == lo && c.is_single_host()));
+        let err = NetRule::parse_allow("icmp://[::1]:80").unwrap_err();
         assert!(format!("{}", err).contains("icmp rule takes no port"));
     }
 
