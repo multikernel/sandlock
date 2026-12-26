@@ -251,10 +251,28 @@ fn main() {
     }
 }
 
+fn command_id(command: &Command) -> Option<&str> {
+    match command {
+        Command::Create { id, .. }
+        | Command::Start { id }
+        | Command::State { id }
+        | Command::Kill { id, .. }
+        | Command::Delete { id, .. }
+        | Command::Exec { id, .. } => Some(id),
+        #[cfg(feature = "checkpoint")]
+        Command::Checkpoint { id, .. } | Command::Restore { id, .. } => Some(id),
+        Command::List | Command::Check => None,
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     // Resolve the state-dir root once, before any state I/O or fork, so the
     // supervisor child inherits the same location.
     state::init_state_dir(cli.root.as_deref().and_then(|p| p.to_str()));
+
+    if let Some(id) = command_id(&cli.command) {
+        state::validate_container_id(id)?;
+    }
 
     match cli.command {
         Command::Create {

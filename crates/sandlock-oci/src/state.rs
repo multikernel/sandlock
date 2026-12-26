@@ -220,6 +220,21 @@ impl SandboxState {
     }
 }
 
+/// Reject container IDs that are not a single path component.
+///
+/// State is stored under the runtime root joined with the id. An id such as
+/// ../victim or an absolute path would make delete remove a directory outside
+/// the state root.
+pub fn validate_container_id(id: &str) -> Result<()> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\0') {
+        anyhow::bail!(
+            "invalid container id {:?}: must be a single path component",
+            id
+        );
+    }
+    Ok(())
+}
+
 /// List all sandbox IDs currently tracked in STATE_DIR.
 pub fn list_sandboxes() -> Result<Vec<String>> {
     let dir_str = state_dir();
