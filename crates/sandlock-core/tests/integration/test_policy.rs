@@ -212,3 +212,18 @@ fn test_cpu_cores_builder() {
     let p = Sandbox::builder().cpu_cores(vec![0, 2, 3]).build().unwrap();
     assert_eq!(p.cpu_cores, Some(vec![0, 2, 3]));
 }
+
+#[test]
+fn test_cpu_cores_rejects_id_past_cpuset() {
+    // cpu_set_t holds CPU_SETSIZE bits. An id at that limit used to be
+    // accepted here and then abort the child in CPU_SET.
+    let err = Sandbox::builder()
+        .cpu_cores(vec![libc::CPU_SETSIZE as u32])
+        .build()
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("cpu_cores"),
+        "expected a cpu_cores error, got {msg}"
+    );
+}

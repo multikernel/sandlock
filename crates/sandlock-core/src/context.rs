@@ -328,6 +328,15 @@ pub(crate) fn confine_child(args: ChildSpawnArgs<'_>) -> ! {
             let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
             unsafe { libc::CPU_ZERO(&mut set) };
             for &core in cores {
+                // CPU_SET does not bounds-check. An id past CPU_SETSIZE
+                // panics (or writes past the mask) and takes the child down.
+                if core >= libc::CPU_SETSIZE as u32 {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "sandlock child: cpu_cores: CPU {core} is outside the affinity mask"
+                    );
+                    unsafe { libc::_exit(127) };
+                }
                 unsafe { libc::CPU_SET(core as usize, &mut set) };
             }
             if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) }
