@@ -158,8 +158,13 @@ impl Applier<'_> {
         file.set_permissions(std::fs::Permissions::from_mode(file_mode(mode)))
             .map_err(|e| io_error(path, e))?;
         if let Some(secs) = mtime {
-            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-            file.set_modified(t).map_err(|e| io_error(path, e))?;
+            // A tar mtime can be larger than the clock can represent (the
+            // base-256 encoding holds values past i64::MAX seconds), and
+            // adding that to the epoch panics. Keep the current mtime then.
+            if let Some(t) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+            {
+                file.set_modified(t).map_err(|e| io_error(path, e))?;
+            }
         }
         Ok(())
     }
@@ -557,6 +562,23 @@ mod tests {
         )
         .unwrap();
         assert!(!root.path().join("dev/null").exists());
+    }
+
+    #[test]
+    fn huge_mtime_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_path("f").unwrap();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        h.set_mtime(u64::MAX);
+        h.set_cksum();
+        b.append(&h, &b"x"[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        apply(dir.path(), bytes).unwrap();
+        assert_eq!(fs::read(dir.path().join("f")).unwrap(), b"x");
     }
 
     #[test]
