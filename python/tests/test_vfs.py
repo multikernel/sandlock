@@ -18,7 +18,9 @@ import pytest
 from sandlock import MemVfs, Sandbox, Vfs, VfsAttr, VfsEntry, VfsKind, VfsNode
 from sandlock import _vfs_ffi
 
-READABLE = ["/usr", "/lib", "/lib64", "/etc", "/bin"]
+# sys.prefix: the sandboxed python3 is whichever one is first on PATH, and
+# its standard library has to be readable too.
+READABLE = list(dict.fromkeys(["/usr", "/lib", "/lib64", "/etc", "/bin", sys.prefix]))
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
