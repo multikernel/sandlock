@@ -16,6 +16,7 @@ pub mod handler;
 pub mod logging;
 pub mod notif_repr;
 mod runtime;
+pub mod vfs;
 
 use runtime::{block_on_runtime, build_live_runtime, build_runtime, with_runtime};
 

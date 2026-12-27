@@ -63,12 +63,12 @@ The async notification supervisor (tokio) handles intercepted syscalls:
 | `mmap/munmap/brk/mremap/mprotect` | Memory limit tracking |
 | `connect/sendto/sendmsg` | IP allowlist + on-behalf execution + HTTP ACL redirect |
 | `bind` | On-behalf bind + port remapping |
-| `openat` | /proc virtualization, COW interception |
+| `openat` | /proc virtualization, [VFS mounts](vfs.md), COW interception |
 | `unlinkat/mkdirat/renameat2` | COW write interception |
 | `execve/execveat` | policy_fn hold + vDSO re-patching |
 | `getrandom` | Deterministic PRNG injection |
 | `clock_nanosleep/timer_settime` | Timer adjustment for frozen time |
-| `getdents64` | PID filtering, COW directory merging |
+| `getdents64` | [VFS listings](vfs.md), PID filtering, COW directory merging |
 | `getsockname` | Port remap translation |
 | `recvfrom/recvmsg` | Port remap translation of a datagram's source |
 

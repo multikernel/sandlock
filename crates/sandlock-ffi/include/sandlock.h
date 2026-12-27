@@ -96,6 +96,37 @@ typedef struct sandlock_handler_t sandlock_handler_t;
 #define SANDLOCK_LOG_TRACE 5
 
 /**
+ * Resolve a path to a node: reply with an attr, or fail with `ENOENT`.
+ */
+#define SANDLOCK_VFS_LOOKUP 0
+
+/**
+ * A file's whole content.
+ */
+#define SANDLOCK_VFS_READ 1
+
+/**
+ * A directory's entries, without `.` and `..`.
+ */
+#define SANDLOCK_VFS_READDIR 2
+
+/**
+ * A symlink's target.
+ */
+#define SANDLOCK_VFS_READLINK 3
+
+#define SANDLOCK_VFS_FILE 0
+
+#define SANDLOCK_VFS_DIR 1
+
+#define SANDLOCK_VFS_SYMLINK 2
+
+/**
+ * `mode` value asking for the kind's default permissions.
+ */
+#define SANDLOCK_VFS_DEFAULT_MODE UINT32_MAX
+
+/**
  * Why a sandboxed process terminated. `EXITED` carries an exit code
  * (`sandlock_result_exit_code`); `SIGNALED` carries the signal number
  * (`sandlock_result_signal`). Linux bottoms both a timeout and an OOM kill out
@@ -250,6 +281,17 @@ typedef struct sandlock_handle_t sandlock_handle_t;
 typedef struct sandlock_pipeline_t sandlock_pipeline_t;
 
 /**
+ * What one callback answered. Owned by sandlock; filled by the callee.
+ */
+typedef struct sandlock_vfs_reply_t sandlock_vfs_reply_t;
+
+/**
+ * A virtual filesystem, ready to mount. Free with `sandlock_vfs_free`;
+ * mounting keeps its own reference.
+ */
+typedef struct sandlock_vfs_t sandlock_vfs_t;
+
+/**
  * One side of a change, as plain data so every binding can hold it on
  * the stack. `digest` is SHA-256 and only meaningful when `has_digest`
  * is 1 (files).
@@ -400,6 +442,15 @@ typedef struct {
   int64_t syscall_nr;
   sandlock_handler_t *handler;
 } sandlock_handler_registration_t;
+
+/**
+ * The callback of a callback VFS. Returns 0 or a positive errno.
+ */
+typedef int32_t (*sandlock_vfs_fn_t)(void *user_data,
+                                     uint32_t op,
+                                     const char *path,
+                                     uint64_t node,
+                                     sandlock_vfs_reply_t *reply);
 
 /**
  * C destructor type for policy_fn user data.
@@ -1946,6 +1997,109 @@ sandlock_result_t *sandlock_run_interactive_with_handlers(const sandlock_sandbox
 int sandlock_set_logger(void (*cb)(uint32_t level, const char *message, void *user_data),
                         uint32_t max_level,
                         void *user_data);
+
+/**
+ * A callback VFS. `node_drop` and `user_data_drop` may be NULL.
+ *
+ * # Safety
+ * `user_data` must stay valid, and be safe to use from any thread, until
+ * `user_data_drop` runs, which happens once the last reference (this handle
+ * and every sandbox it was mounted in) is gone. The callbacks must not
+ * unwind.
+ */
+sandlock_vfs_t *sandlock_vfs_new(sandlock_vfs_fn_t cb,
+                                 void (*node_drop)(void *user_data, uint64_t node),
+                                 void *user_data,
+                                 void (*user_data_drop)(void *user_data));
+
+/**
+ * An empty in-memory tree.
+ */
+sandlock_vfs_t *sandlock_vfs_mem_new(void);
+
+/**
+ * Add a file to an in-memory tree; parents are created. Returns 0, or -1
+ * for a NULL or non-memory `vfs` or a path through `..`.
+ *
+ * # Safety
+ * `path` is a NUL-terminated string; `data` points to `len` bytes, or is
+ * NULL when `len` is 0.
+ */
+int32_t sandlock_vfs_mem_file(sandlock_vfs_t *vfs,
+                              const char *path,
+                              const uint8_t *data,
+                              uintptr_t len);
+
+/**
+ * Add an empty directory to an in-memory tree.
+ *
+ * # Safety
+ * `path` is a NUL-terminated string.
+ */
+int32_t sandlock_vfs_mem_dir(sandlock_vfs_t *vfs, const char *path);
+
+/**
+ * Add a symlink to an in-memory tree. The target is stored as given.
+ *
+ * # Safety
+ * `path` and `target` are NUL-terminated strings.
+ */
+int32_t sandlock_vfs_mem_symlink(sandlock_vfs_t *vfs, const char *path, const char *target);
+
+/**
+ * # Safety
+ * `vfs` is NULL or a handle not yet freed.
+ */
+void sandlock_vfs_free(sandlock_vfs_t *vfs);
+
+/**
+ * Mount `vfs` at `path`, an absolute guest path. The builder keeps its own
+ * reference; the caller still frees `vfs`. An in-memory tree is copied as
+ * it stands. An invalid path fails `sandlock_sandbox_build`.
+ *
+ * # Safety
+ * `b` is a builder, `path` a NUL-terminated string, `vfs` a live handle.
+ */
+sandlock_builder_t *sandlock_sandbox_builder_vfs_mount(sandlock_builder_t *b,
+                                                       const char *path,
+                                                       const sandlock_vfs_t *vfs);
+
+/**
+ * Answer `SANDLOCK_VFS_LOOKUP`. `kind` is a `SANDLOCK_VFS_*` kind; `mode`
+ * is permission bits or `SANDLOCK_VFS_DEFAULT_MODE`; `ino` 0 derives one
+ * from the path; `node` is passed back to the node's later calls. Returns
+ * 0, or -1 for an invalid kind, which fails the lookup with `EIO`.
+ *
+ * # Safety
+ * `reply` is the pointer the callback was given, used only during the call.
+ */
+int32_t sandlock_vfs_reply_attr(sandlock_vfs_reply_t *reply,
+                                uint32_t kind,
+                                uint64_t size,
+                                uint32_t mode,
+                                int64_t mtime_sec,
+                                uint32_t mtime_nsec,
+                                uint64_t ino,
+                                uint64_t node);
+
+/**
+ * Answer `SANDLOCK_VFS_READ` or `SANDLOCK_VFS_READLINK` with `len` bytes,
+ * copied before this returns.
+ *
+ * # Safety
+ * `reply` as for `sandlock_vfs_reply_attr`; `data` points to `len` bytes,
+ * or is NULL when `len` is 0.
+ */
+int32_t sandlock_vfs_reply_bytes(sandlock_vfs_reply_t *reply, const uint8_t *data, uintptr_t len);
+
+/**
+ * Add one entry to a `SANDLOCK_VFS_READDIR` answer. Entries named `.`,
+ * `..`, or containing `/` are dropped from the listing.
+ *
+ * # Safety
+ * `reply` as for `sandlock_vfs_reply_attr`; `name` a NUL-terminated string.
+ */
+int32_t sandlock_vfs_reply_entry(sandlock_vfs_reply_t *reply, const char *name, uint32_t kind);
 
 #ifdef __cplusplus
 }  // extern "C"

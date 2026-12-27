@@ -55,6 +55,7 @@ mod transparent_proxy;
 #[path = "transparent_proxy/disabled.rs"]
 mod transparent_proxy;
 pub(crate) mod vdso;
+pub mod vfs;
 
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::{Checkpoint, SkippedFd};
@@ -87,6 +88,7 @@ pub use crate::profile::{format_net_rule, ProfileInput, ProgramSpec};
 // Public extension API — see docs/extension-handlers.md.
 pub use seccomp::dispatch::{Handler, HandlerCtx, HandlerError};
 pub use seccomp::syscall::{Syscall, SyscallError};
+pub use vfs::{MemVfs, Vfs, VfsAttr, VfsEntry, VfsKind, VfsMount, VfsNode};
 
 /// Query the Landlock ABI version supported by the running kernel.
 pub fn landlock_abi_version() -> Result<u32, error::ConfinementError> {

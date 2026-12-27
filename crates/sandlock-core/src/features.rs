@@ -45,6 +45,8 @@ pub(crate) struct SandboxFeatures {
     /// deny-only+HTTP staying default-allow).
     pub(crate) net_allow_present: bool,
     pub(crate) net_deny: bool,
+    /// At least one read-only virtual filesystem is mounted.
+    pub(crate) vfs: bool,
 }
 
 impl SandboxFeatures {
@@ -89,6 +91,7 @@ impl SandboxFeatures {
             net_allow_present: sandbox.net_allow_is_active()
                 || !sandbox.approvable_net_allow().is_empty(),
             net_deny: !sandbox.net_deny.is_empty(),
+            vfs: !sandbox.vfs_mounts.is_empty(),
         }
     }
 }

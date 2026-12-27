@@ -464,6 +464,11 @@ fn notify_syscalls(features: &SandboxFeatures, deny: &[u32]) -> Vec<u32> {
     }
 
     nrs.extend(&procfs_hosts_notif_syscalls());
+    // Without these the kernel never raises the notifications and the layer
+    // silently never answers.
+    if features.vfs {
+        nrs.extend(&crate::vfs::notif_syscalls());
+    }
     nrs.extend(NETLINK_NOTIF_SYSCALLS);
     // A notified syscall would bypass the deny.
     if !deny.contains(&(libc::SYS_sysinfo as u32)) {

@@ -579,6 +579,21 @@ pub(crate) fn build_dispatch_table(
     }
 
     // ------------------------------------------------------------------
+    // Read-only virtual filesystems (see `crate::vfs`).
+    //
+    // After the /proc, /etc/hosts and CA handlers, so a mount cannot displace
+    // sensitive-path blocking or PID filtering. Before chroot and COW: the
+    // chroot handler answers every open inside the chroot and would serve the
+    // real file first. The listing handler must precede the deterministic
+    // listing and the trailing on-behalf getdents, which read a directory fd
+    // and answer unconditionally: after them the guest would see the empty
+    // anchor instead of the listing.
+    // ------------------------------------------------------------------
+    if let Some(vfs) = ctx.vfs.clone() {
+        register_vfs_handlers(&mut table, &vfs, ctx, true);
+    }
+
+    // ------------------------------------------------------------------
     // Chroot path interception (before COW)
     // ------------------------------------------------------------------
     if policy.chroot_root.is_some() {
@@ -645,13 +660,14 @@ pub(crate) fn build_dispatch_table(
     }
 
     // ------------------------------------------------------------------
-    // Hostname virtualization. The `/etc/hostname` shim is registered
-    // for every open-family syscall so dirfd-relative and legacy `open`
-    // spellings can't leak the host's real hostname.
+    // Hostname virtualization. `/etc/hostname` is a builtin VFS file,
+    // answered for every open-family and metadata spelling so dirfd-relative
+    // and legacy `open` spellings can't leak the host's real hostname. It
+    // keeps the slot the open shim it replaces had, after the chroot
+    // handler, so that the chroot grant check still comes first.
     // ------------------------------------------------------------------
     if let Some(ref hostname) = policy.virtual_hostname {
         let hostname_for_uname = hostname.clone();
-        let hostname_for_open = hostname.clone();
         let uname = policy.uname.clone();
         table.register(libc::SYS_uname, move |cx: &HandlerCtx| {
             let notif = cx.notif;
@@ -660,17 +676,12 @@ pub(crate) fn build_dispatch_table(
             let uname = uname.clone();
             async move { crate::procfs::handle_uname(&notif, &hostname, &uname, notif_fd) }
         });
-        for nr in open_family_syscalls() {
-            let hostname = hostname_for_open.clone();
-            table.register(nr, move |cx: &HandlerCtx| {
-                let hostname = hostname.clone();
-                let open = cx.open();
-                async move {
-                    open.and_then(|open| crate::procfs::handle_hostname_open(&open, &hostname))
-                        .unwrap_or(NotifAction::Continue)
-                }
-            });
-        }
+        let builtin = Arc::new(crate::vfs::VfsState::new(&[crate::vfs::ProcVfs::mount(
+            "/etc/hostname",
+            crate::procfs::hostname_content(hostname),
+        )]));
+        // A single file: there is no directory to list.
+        register_vfs_handlers(&mut table, &builtin, ctx, false);
     }
 
     // /etc/hosts is registered above the chroot block — see the comment there.
@@ -825,6 +836,48 @@ pub(crate) fn build_dispatch_table(
     }
 
     table
+}
+
+/// Register a VFS state's open, metadata and, with `listings`, directory
+/// listing handlers at the current position of the chain.
+fn register_vfs_handlers(
+    table: &mut DispatchTable,
+    vfs: &Arc<crate::vfs::VfsState>,
+    ctx: &Arc<SupervisorCtx>,
+    listings: bool,
+) {
+    for nr in open_family_syscalls() {
+        let vfs = Arc::clone(vfs);
+        let sup = Arc::clone(ctx);
+        table.register(nr, move |cx: &HandlerCtx| {
+            let action = cx.open().map_or(NotifAction::Continue, |open| {
+                crate::vfs::handle_open(&vfs, &open, &sup.policy)
+            });
+            async move { action }
+        });
+    }
+    for nr in crate::procfs::net_dispatch::metadata_syscalls() {
+        let vfs = Arc::clone(vfs);
+        let sup = Arc::clone(ctx);
+        table.register(nr, move |cx: &HandlerCtx| {
+            let action = crate::vfs::handle_metadata(&vfs, &cx.notif, &sup, cx.notif_fd);
+            async move { action }
+        });
+    }
+    if !listings {
+        return;
+    }
+    for nr in [Some(libc::SYS_getdents64), arch::sys_getdents()]
+        .into_iter()
+        .flatten()
+    {
+        let vfs = Arc::clone(vfs);
+        let sup = Arc::clone(ctx);
+        table.register(nr, move |cx: &HandlerCtx| {
+            let action = crate::vfs::handle_getdents(&vfs, &cx.notif, &sup.policy, cx.notif_fd);
+            async move { action }
+        });
+    }
 }
 
 // ============================================================
@@ -1327,6 +1380,7 @@ mod handler_tests {
             child_pidfd: None,
             notif_fd: -1,
             mem_gate: Default::default(),
+            vfs: None,
         })
     }
 

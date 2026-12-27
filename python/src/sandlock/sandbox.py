@@ -590,6 +590,10 @@ class Sandbox:
     work_fn: Callable | None = field(default=None, repr=False, metadata={"runtime": True})
     """Callback run in each COW clone, receives clone_id as argument."""
 
+    vfs_mounts: list = field(default_factory=list, repr=False, metadata={"runtime": True})
+    """Read-only virtual filesystems, as ``(guest_path, vfs)`` pairs. Add them
+    with :meth:`vfs_mount` and :meth:`vfs_files`."""
+
     def __post_init__(self):
         if self.policy_fn is not None and not isinstance(self.policy_fn, PolicyFn):
             raise TypeError("policy_fn must be a PolicyFn or None")
@@ -648,6 +652,29 @@ class Sandbox:
     # ------------------------------------------------------------------
     # Config helper methods
     # ------------------------------------------------------------------
+
+    def vfs_mount(self, path: str, vfs) -> "Sandbox":
+        """Mount a read-only :class:`sandlock.vfs.Vfs` at ``path``.
+
+        ``path`` is an absolute guest path. Every ``open``, ``stat``,
+        ``access``, ``readlink`` and directory listing under it is answered by
+        ``vfs`` before the kernel would see it: the mount needs no
+        ``fs_readable`` grant, and nothing the host has at ``path`` shows
+        through. Writes fail with ``EROFS``. Returns ``self`` for chaining.
+        """
+        from .vfs import MemVfs, Vfs
+        if not isinstance(vfs, (Vfs, MemVfs)):
+            raise TypeError(f"vfs must be a sandlock.vfs.Vfs or MemVfs, got {type(vfs).__name__}")
+        self.vfs_mounts.append((str(path), vfs))
+        return self
+
+    def vfs_files(self, path: str, files) -> "Sandbox":
+        """Mount fixed files at ``path``: a mapping of paths relative to it to
+        their content (``bytes`` or ``str``). Parent directories are implied.
+        Served natively, without calling back into Python. Returns ``self``.
+        """
+        from .vfs import MemVfs
+        return self.vfs_mount(path, MemVfs(files))
 
     def cpu_pct(self) -> int | None:
         """Return max_cpu as a clamped percentage (1–100), or None."""

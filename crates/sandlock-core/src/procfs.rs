@@ -21,7 +21,7 @@
 //     supervisor opened from its own copy of the path, so a later swap of
 //     the string in child memory changes nothing.
 
-mod metadata;
+pub(crate) mod metadata;
 pub(crate) mod net;
 pub(crate) mod net_dispatch;
 mod net_metadata;
@@ -240,11 +240,9 @@ pub(crate) async fn render_virtual_file(
         // The real file names the host's slice and scope. This is what a
         // task sees from inside a cgroup namespace of its own.
         VirtualFile::Cgroup => b"0::/\n".to_vec(),
-        VirtualFile::Hostname => format!(
-            "{}\n",
-            policy.virtual_hostname.as_deref().unwrap_or_default()
-        )
-        .into_bytes(),
+        VirtualFile::Hostname => {
+            hostname_content(policy.virtual_hostname.as_deref().unwrap_or_default())
+        }
         VirtualFile::EtcHosts => policy.virtual_etc_hosts.clone().into_bytes(),
         VirtualFile::OsType => uts_line(&policy.uname.sysname),
         VirtualFile::OsRelease => uts_line(&policy.uname.release),
@@ -1190,15 +1188,9 @@ pub(crate) async fn handle_sysinfo(
     }
 }
 
-/// Answer an open of /etc/hostname with the virtual hostname.
-pub(crate) fn handle_hostname_open(open: &OpenRequest, hostname: &str) -> Option<NotifAction> {
-    if open.target.as_deref() != Some(std::path::Path::new("/etc/hostname")) {
-        return None;
-    }
-    Some(inject_memfd(
-        format!("{}\n", hostname).as_bytes(),
-        open.args.flags,
-    ))
+/// The content of the virtual /etc/hostname.
+pub(crate) fn hostname_content(hostname: &str) -> Vec<u8> {
+    format!("{}\n", hostname).into_bytes()
 }
 
 /// Answer an open of /etc/hosts with the virtual file: a fixed loopback view
@@ -1279,11 +1271,16 @@ pub(crate) fn joined_absolute(
     // sandbox's virtual namespace so relative and absolute spellings
     // resolve identically and the open-family shims (proc synthesis,
     // /etc/hosts, /etc/hostname, random seed, CA inject) match either way.
-    let to_virtual = |host: PathBuf| match chroot_root {
-        Some(root) => {
-            crate::chroot::resolve::host_to_virtual(root, chroot_mounts, &host).unwrap_or(host)
-        }
-        None => host,
+    // A VFS directory fd points at the supervisor's anchor tree; the child
+    // knows it by the guest path it opened.
+    let to_virtual = |host: PathBuf| match crate::vfs::host_to_guest(&host) {
+        Some(guest) => guest,
+        None => match chroot_root {
+            Some(root) => {
+                crate::chroot::resolve::host_to_virtual(root, chroot_mounts, &host).unwrap_or(host)
+            }
+            None => host,
+        },
     };
 
     Some(if Path::new(path).is_absolute() {

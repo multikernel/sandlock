@@ -98,3 +98,6 @@ mod test_tty;
 
 #[path = "integration/test_process_groups.rs"]
 mod test_process_groups;
+
+#[path = "integration/test_vfs.rs"]
+mod test_vfs;
