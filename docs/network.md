@@ -82,7 +82,9 @@ deny always wins an overlap:
 
 **Unspecified destinations.** Linux sends a connect to `0.0.0.0` or `::`
 to loopback. Sandlock rewrites that destination to `127.0.0.1` or `::1`
-before the check, so rules for loopback cover it.
+before the check, so rules for loopback cover it. A rule for exactly
+`0.0.0.0` or `::` would never match and is rejected; name `127.0.0.1` or
+`::1` instead. Ranges such as `0.0.0.0/0` and `::/0` still work.
 
 **Resolution.** Only hostname targets touch DNS: they are resolved once
 at sandbox start and pinned in a synthetic `/etc/hosts` (across all

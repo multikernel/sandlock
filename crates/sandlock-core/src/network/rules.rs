@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -211,9 +211,11 @@ impl NetRule {
                     label, spec
                 )));
             }
+            let target = parse_target(rest, label, allow_hosts)?;
+            reject_unspecified(&target, label, spec)?;
             return Ok(vec![NetRule {
                 protocol: Protocol::Icmp,
-                target: parse_target(rest, label, allow_hosts)?,
+                target,
                 ports: Vec::new(),
                 all_ports: true,
             }]);
@@ -256,6 +258,7 @@ impl NetRule {
             };
             (target, ports, all_ports)
         };
+        reject_unspecified(&target, label, spec)?;
 
         // A scheme pins one protocol; no scheme covers both port-carrying
         // protocols, so the spec expands to a TCP rule plus a UDP rule.
@@ -272,6 +275,25 @@ impl NetRule {
                 all_ports,
             })
             .collect())
+    }
+}
+
+/// Reject a rule for exactly `0.0.0.0` or `::`. Destinations are checked after
+/// an unspecified address is rewritten to loopback, so the rule would never
+/// match and a deny would fail open. Ranges such as `0.0.0.0/0` are kept.
+fn reject_unspecified(target: &NetTarget, label: &str, spec: &str) -> Result<(), SandboxError> {
+    match target {
+        NetTarget::Cidr(c) if c.is_single_host() && c.addr.is_unspecified() => {
+            let loopback = match c.addr {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            };
+            Err(SandboxError::Invalid(format!(
+                "{}: `{}` never matches, because a connection to {} goes to loopback; use {}",
+                label, spec, c.addr, loopback
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -843,6 +865,42 @@ mod tests {
         let r = allow_pair("fc00::/7");
         assert!(matches!(&r.target, NetTarget::Cidr(c) if !c.is_single_host()));
         assert!(r.all_ports);
+    }
+
+    #[test]
+    fn rules_for_the_unspecified_address_are_rejected() {
+        for (spec, loopback) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("0.0.0.0/32", "127.0.0.1"),
+            ("0.0.0.0:443", "127.0.0.1"),
+            ("0.0.0.0/32:443", "127.0.0.1"),
+            ("udp://0.0.0.0:53", "127.0.0.1"),
+            ("icmp://0.0.0.0", "127.0.0.1"),
+            ("::ffff:0.0.0.0", "127.0.0.1"),
+            ("::", "::1"),
+            ("::/128", "::1"),
+            ("[::]:443", "::1"),
+            ("icmp://::", "::1"),
+        ] {
+            for parsed in [NetRule::parse_allow(spec), NetRule::parse_deny(spec)] {
+                let err = parsed.expect_err(spec).to_string();
+                assert!(err.ends_with(&format!("use {loopback}")), "{spec}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn ranges_that_start_at_the_unspecified_address_are_kept() {
+        for spec in [
+            "0.0.0.0/0",
+            "0.0.0.0/8:443",
+            "::/0",
+            "[::/0]:443",
+            "icmp://::/0",
+        ] {
+            assert!(NetRule::parse_allow(spec).is_ok(), "{spec}");
+            assert!(NetRule::parse_deny(spec).is_ok(), "{spec}");
+        }
     }
 
     #[tokio::test]
