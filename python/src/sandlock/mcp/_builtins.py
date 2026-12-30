@@ -12,7 +12,12 @@ from __future__ import annotations
 
 
 def shell(command: str) -> str:
-    """Run a shell command and return stdout+stderr."""
+    """Run a shell command and return stdout+stderr.
+
+    The time limit is enforced by the sandbox running this tool (the
+    McpSandbox per-call timeout), not here, so it follows the server's
+    ``--timeout`` option.
+    """
     import subprocess
 
     result = subprocess.run(
@@ -20,7 +25,6 @@ def shell(command: str) -> str:
         shell=True,
         capture_output=True,
         text=True,
-        timeout=30,
     )
     output = result.stdout
     if result.stderr:

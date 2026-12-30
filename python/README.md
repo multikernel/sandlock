@@ -949,6 +949,17 @@ pip install 'sandlock[mcp-remote]'
 sandlock-mcp --transport sse --host 0.0.0.0 --port 8080 --workspace /tmp/sandbox
 ```
 
+Server options:
+
+| Option | Meaning |
+|---|---|
+| `--timeout SECS` | Time limit per tool call in seconds (default: 30) |
+| `--max-memory SIZE` | Memory limit applied to every tool, e.g. `512M` (default: per-tool built-in limits) |
+| `--tools LIST` | Comma-separated tools to enable, e.g. `read_file,list_files` (default: all) |
+
+Disabled tools are neither listed nor callable, and an unknown name in
+`--tools` is a startup error listing the valid tools.
+
 Claude Desktop configuration:
 
 ```json

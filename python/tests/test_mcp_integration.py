@@ -313,3 +313,16 @@ def test_create_server_still_importable():
     """create_server is lazily importable from the package."""
     from sandlock.mcp import create_server
     assert callable(create_server)
+
+
+def test_shell_tool_follows_server_timeout(tmp_path):
+    """The shell builtin is governed by the sandbox per-call timeout
+    (server ``--timeout``), not a hardcoded limit: with timeout=2 a
+    `sleep 5` command is killed, where the old default of 30 s would
+    have let it finish."""
+    pytest.importorskip("mcp")
+    from sandlock.mcp import create_server
+
+    _, sandbox = create_server(str(tmp_path), timeout=2.0)
+    with pytest.raises(RuntimeError, match="failed"):
+        asyncio.run(sandbox.call_tool("shell", {"command": "sleep 5"}))
