@@ -86,6 +86,21 @@ pub(crate) fn read_sockaddr(
     read_child_mem(notif_fd, id, pid, ptr, len).map_err(|_| libc::EIO)
 }
 
+/// [`read_sockaddr`] for the destination of a connect or send. An unspecified
+/// IP address is rewritten to loopback, which is where Linux sends it, so the
+/// address the policy checks is the address the supervisor uses.
+pub(crate) fn read_destination(
+    notif_fd: RawFd,
+    id: u64,
+    pid: u32,
+    ptr: u64,
+    len: usize,
+) -> Result<Vec<u8>, i32> {
+    let mut bytes = read_sockaddr(notif_fd, id, pid, ptr, len)?;
+    materialize::unspecified_to_loopback(&mut bytes);
+    Ok(bytes)
+}
+
 // ============================================================
 // query_socket_protocol — derive the rule Protocol from a fd via getsockopt
 // ============================================================
