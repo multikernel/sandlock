@@ -92,7 +92,7 @@ policy on each call.
 |---|---|
 | Filesystem | `FSReadable`, `FSWritable`, `FSDenied`, `Workdir`, `Cwd`, `Chroot`, `FSMount`, `FSMountRO`, `Image` |
 | Network | `NetAllow`, `NetDeny`, `NetAllowBind`, `NetDenyBind`, `PortRemap` |
-| HTTP ACL | `HTTPAllow`, `HTTPDeny`, `HTTPPorts`, `HTTPCAFile`, `HTTPKeyFile` |
+| HTTP ACL | `HTTPAllow`, `HTTPDeny`, `HTTPPorts`, `HTTPCAFile`, `HTTPKeyFile`, `HTTPInjectCA`, `HTTPCAOut` |
 | Resources | `MaxMemory`, `MaxDisk`, `MaxProcesses`, `MaxCPU`, `MaxOpenFiles`, `CPUCores`, `NumCPUs`, `GPUDevices` |
 | Syscalls | `ExtraAllowSyscalls`, `ExtraDenySyscalls` |
 | Determinism | `RandomSeed`, `TimeStart`, `NoRandomizeMemory`, `NoHugePages`, `DeterministicDirs` |
@@ -211,8 +211,8 @@ sb, err := sandlock.LoadProfile("build")        // or LoadProfileFile(path), Par
 names, err := sandlock.ListProfiles()
 ```
 
-A profile field the Go `Sandbox` cannot express (such as `[config].http_inject_ca`)
-is an error rather than silently dropped.
+A profile field the Go `Sandbox` cannot express is an error rather than silently
+dropped.
 
 ### Dynamic policy callbacks
 

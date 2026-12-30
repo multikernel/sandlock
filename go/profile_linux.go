@@ -23,6 +23,8 @@ import (
 type resolvedProfile struct {
 	HTTPCA             string            `json:"http_ca"`
 	HTTPKey            string            `json:"http_key"`
+	HTTPInjectCA       []string          `json:"http_inject_ca"`
+	HTTPCAOut          string            `json:"http_ca_out"`
 	FSStorage          string            `json:"fs_storage"`
 	Workdir            string            `json:"workdir"`
 	RandomSeed         *uint64           `json:"random_seed"`
@@ -110,6 +112,7 @@ func ParseProfile(toml string) (*Sandbox, error) {
 		PortRemap: r.PortRemap,
 		HTTPAllow: r.HTTPAllow, HTTPDeny: r.HTTPDeny, HTTPPorts: r.HTTPPorts,
 		HTTPCAFile: r.HTTPCA, HTTPKeyFile: r.HTTPKey,
+		HTTPInjectCA: r.HTTPInjectCA, HTTPCAOut: r.HTTPCAOut,
 		MaxMemory: r.MaxMemory, MaxDisk: r.MaxDisk, MaxProcesses: r.MaxProcesses,
 		MaxCPU: r.MaxCPU, MaxOpenFiles: r.MaxOpenFiles, CPUCores: r.CPUCores,
 		NumCPUs: r.NumCPUs, GPUDevices: r.GPUDevices,

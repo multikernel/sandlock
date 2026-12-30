@@ -178,11 +178,11 @@ func (s *Sandbox) validateStrings() error {
 	groups := [][]string{
 		s.FSReadable, s.FSWritable, s.FSDenied,
 		s.NetAllow, s.NetDeny, s.NetAllowBind, s.NetDenyBind,
-		s.HTTPAllow, s.HTTPDeny,
+		s.HTTPAllow, s.HTTPDeny, s.HTTPInjectCA,
 		s.ExtraAllowSyscalls, s.ExtraDenySyscalls,
 		s.approvableNetAllow(),
 		{s.Workdir, s.Cwd, s.Chroot, s.FSStorage, s.MaxMemory, s.MaxDisk,
-			s.TimeStart, s.HTTPCAFile, s.HTTPKeyFile, s.Name},
+			s.TimeStart, s.HTTPCAFile, s.HTTPKeyFile, s.HTTPCAOut, s.Name},
 	}
 	for _, g := range groups {
 		for _, v := range g {
@@ -350,6 +350,16 @@ func (s *Sandbox) buildPolicy() (*C.sandlock_sandbox_t, error) {
 		str(func(b *C.sandlock_builder_t, c *C.char) *C.sandlock_builder_t {
 			return C.sandlock_sandbox_builder_http_key(b, c)
 		}, s.HTTPKeyFile)
+	}
+	for _, p := range s.HTTPInjectCA {
+		str(func(b *C.sandlock_builder_t, c *C.char) *C.sandlock_builder_t {
+			return C.sandlock_sandbox_builder_http_inject_ca(b, c)
+		}, p)
+	}
+	if s.HTTPCAOut != "" {
+		str(func(b *C.sandlock_builder_t, c *C.char) *C.sandlock_builder_t {
+			return C.sandlock_sandbox_builder_http_ca_out(b, c)
+		}, s.HTTPCAOut)
 	}
 
 	// Resource limits.
