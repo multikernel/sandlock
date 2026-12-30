@@ -50,6 +50,14 @@ pub struct Image {
     pub config: ImageConfig,
 }
 
+/// Metadata for one unpacked image in the cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedImage {
+    pub digest: String,
+    pub size: u64,
+    pub unpacked: std::time::SystemTime,
+}
+
 /// The run settings an image carries in its config blob.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +78,11 @@ impl ImageConfig {
             combined
         }
     }
+}
+
+/// List unpacked images in the cache, newest first.
+pub fn list(cache_dir: Option<&Path>) -> Result<Vec<CachedImage>, SandlockError> {
+    Cache::new(cache_dir).list()
 }
 
 /// Resolve `reference` to an unpacked image, unpacking it on first use.
@@ -246,6 +259,77 @@ impl Cache {
         })
     }
 
+    fn list(&self) -> Result<Vec<CachedImage>, SandlockError> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        };
+
+        let mut images = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !is_hex_digest(name) {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            }
+            let entry_path = entry.path();
+            let meta = match fs::symlink_metadata(entry_path.join(CONFIG_FILE)) {
+                Ok(meta) if meta.file_type().is_file() => meta,
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            };
+            match fs::symlink_metadata(entry_path.join("rootfs")) {
+                Ok(rootfs_meta) if rootfs_meta.file_type().is_dir() => {}
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            }
+            let unpacked = meta.modified().map_err(SandboxRuntimeError::Io)?;
+            let size = dir_size(&entry_path).map_err(SandboxRuntimeError::Io)?;
+            images.push(CachedImage {
+                digest: name.to_string(),
+                size,
+                unpacked,
+            });
+        }
+
+        images.sort_by(|a, b| {
+            b.unpacked
+                .cmp(&a.unpacked)
+                .then_with(|| a.digest.cmp(&b.digest))
+        });
+        Ok(images)
+    }
+
     fn temp_path(&self, suffix: &str) -> Result<PathBuf, SandlockError> {
         fs::create_dir_all(&self.dir).map_err(SandboxRuntimeError::Io)?;
         Ok(self
@@ -302,6 +386,71 @@ impl Cache {
             .into()
         })
     }
+}
+
+fn is_hex_digest(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn dir_size(path: &Path) -> io::Result<u64> {
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut total = 0u64;
+    let mut seen = HashSet::new();
+    let mut stack = vec![path.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
+            let entry_path = entry.path();
+            let meta = match fs::symlink_metadata(&entry_path) {
+                Ok(m) => m,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                stack.push(entry_path);
+            } else if ft.is_file() {
+                if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -572,5 +721,151 @@ mod tests {
         });
         assert!(res.is_err());
         assert_eq!(fs::read_dir(&cache.dir).unwrap().count(), 0);
+    }
+
+    fn write_cached_image(
+        cache_dir: &Path,
+        digest: &str,
+        config_bytes: &[u8],
+        mtime: std::time::SystemTime,
+    ) -> PathBuf {
+        let dir = cache_dir.join(digest);
+        fs::create_dir_all(dir.join("rootfs")).unwrap();
+        let cfg_path = dir.join(CONFIG_FILE);
+        fs::write(&cfg_path, config_bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&cfg_path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn list_missing_or_empty_cache_returns_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        assert!(list(Some(&missing)).unwrap().is_empty());
+        assert!(list(Some(tmp.path())).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_ignores_non_image_entries_and_sorts_newest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let older_digest = "a".repeat(64);
+        let newer_digest = "b".repeat(64);
+        let incomplete_digest = "c".repeat(64);
+        let base_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let older_time = base_time;
+        let newer_time = base_time + std::time::Duration::from_secs(60);
+
+        let older_dir = write_cached_image(tmp.path(), &older_digest, b"{}", older_time);
+        fs::write(older_dir.join("rootfs/file.bin"), vec![0u8; 10]).unwrap();
+
+        let newer_dir = write_cached_image(tmp.path(), &newer_digest, b"{}", newer_time);
+        fs::write(newer_dir.join("rootfs/big.bin"), vec![0u8; 25]).unwrap();
+
+        fs::create_dir_all(tmp.path().join("blobs/sha256")).unwrap();
+        fs::write(tmp.path().join("blobs/sha256/abc"), b"blob").unwrap();
+        fs::create_dir_all(tmp.path().join(".tmp-123/rootfs")).unwrap();
+        fs::create_dir_all(tmp.path().join(&incomplete_digest).join("rootfs")).unwrap();
+
+        let images = list(Some(tmp.path())).unwrap();
+        assert_eq!(images.len(), 2);
+
+        assert_eq!(images[0].digest, newer_digest);
+        assert_eq!(images[0].size, 2 + 25);
+        assert_eq!(images[0].unpacked, newer_time);
+
+        assert_eq!(images[1].digest, older_digest);
+        assert_eq!(images[1].size, 2 + 10);
+        assert_eq!(images[1].unpacked, older_time);
+    }
+
+    #[test]
+    fn list_does_not_follow_symlinks_and_deduplicates_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let external = tmp.path().join("external.bin");
+        fs::write(&external, vec![0u8; 4096]).unwrap();
+
+        let digest = "d".repeat(64);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2000);
+        let img_dir = write_cached_image(&cache_dir, &digest, b"{}", mtime);
+        let rootfs = img_dir.join("rootfs");
+
+        let original = rootfs.join("original.bin");
+        fs::write(&original, vec![0u8; 100]).unwrap();
+        fs::hard_link(&original, rootfs.join("hardlink.bin")).unwrap();
+
+        std::os::unix::fs::symlink(&external, rootfs.join("ext-link")).unwrap();
+        std::os::unix::fs::symlink("loop-b", rootfs.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", rootfs.join("loop-b")).unwrap();
+        std::os::unix::fs::symlink(".", rootfs.join("self-dir")).unwrap();
+
+        let images = list(Some(&cache_dir)).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].digest, digest);
+        assert_eq!(images[0].size, 2 + 100);
+    }
+
+    #[test]
+    fn list_skips_missing_rootfs_and_symlinked_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let valid = "1".repeat(64);
+        let no_rootfs = "2".repeat(64);
+        let file_rootfs = "3".repeat(64);
+        let symlink_config = "4".repeat(64);
+        let loop_config = "5".repeat(64);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(3000);
+
+        write_cached_image(&cache_dir, &valid, b"{}", mtime);
+
+        fs::create_dir_all(cache_dir.join(&no_rootfs)).unwrap();
+        fs::write(cache_dir.join(&no_rootfs).join(CONFIG_FILE), b"{}").unwrap();
+
+        fs::create_dir_all(cache_dir.join(&file_rootfs)).unwrap();
+        fs::write(cache_dir.join(&file_rootfs).join(CONFIG_FILE), b"{}").unwrap();
+        fs::write(cache_dir.join(&file_rootfs).join("rootfs"), b"not a dir").unwrap();
+
+        let external = tmp.path().join("external.json");
+        fs::write(&external, b"{}").unwrap();
+        fs::create_dir_all(cache_dir.join(&symlink_config).join("rootfs")).unwrap();
+        std::os::unix::fs::symlink(&external, cache_dir.join(&symlink_config).join(CONFIG_FILE))
+            .unwrap();
+
+        fs::create_dir_all(cache_dir.join(&loop_config).join("rootfs")).unwrap();
+        std::os::unix::fs::symlink(CONFIG_FILE, cache_dir.join(&loop_config).join(CONFIG_FILE))
+            .unwrap();
+
+        let images = list(Some(&cache_dir)).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].digest, valid);
+    }
+
+    #[test]
+    fn list_skips_unreadable_subdirectories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let digest = "6".repeat(64);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4000);
+        let img_dir = write_cached_image(tmp.path(), &digest, b"{}", mtime);
+        let secret = img_dir.join("rootfs/secret");
+        fs::create_dir_all(&secret).unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let res = list(Some(tmp.path()));
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let images = res.unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].digest, digest);
     }
 }
