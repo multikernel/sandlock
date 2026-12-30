@@ -185,6 +185,195 @@ fn test_profile_list_empty() {
     assert!(output.status.success());
 }
 
+#[cfg(feature = "profiles")]
+const VALID_PROFILE: &str = r#"
+[program]
+exec = "/bin/true"
+
+[filesystem]
+read = ["/usr", "/lib", "/bin"]
+"#;
+
+#[cfg(feature = "profiles")]
+fn write_named_profile(home: &std::path::Path, name: &str, content: &str) {
+    let dir = home.join(".config/sandlock/profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.toml")), content).unwrap();
+}
+
+#[test]
+#[cfg(feature = "profiles")]
+fn test_profile_validate_named_profile() {
+    let home = tempfile::tempdir().unwrap();
+    write_named_profile(home.path(), "build", VALID_PROFILE);
+    let output = sandlock_bin()
+        .env("HOME", home.path())
+        .args(["profile", "validate", "build"])
+        .output()
+        .expect("failed to run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("build"), "stdout: {stdout}");
+    assert!(
+        stdout.to_lowercase().contains("valid"),
+        "stdout should confirm validity: {stdout}"
+    );
+}
+
+#[test]
+#[cfg(feature = "profiles")]
+fn test_profile_validate_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ci.toml");
+    std::fs::write(&path, VALID_PROFILE).unwrap();
+    let output = sandlock_bin()
+        .args(["profile", "validate", "--file", path.to_str().unwrap()])
+        .output()
+        .expect("failed to run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("ci.toml"), "stdout: {stdout}");
+    assert!(
+        stdout.to_lowercase().contains("valid"),
+        "stdout should confirm validity: {stdout}"
+    );
+}
+
+#[test]
+#[cfg(feature = "profiles")]
+fn test_profile_validate_requires_name_or_file() {
+    let output = sandlock_bin()
+        .args(["profile", "validate"])
+        .output()
+        .expect("failed to run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "validate without target should fail"
+    );
+    assert!(
+        stderr.contains("profile name") && stderr.contains("--file"),
+        "stderr should ask for a profile name or --file: {stderr}"
+    );
+}
+
+#[test]
+#[cfg(feature = "profiles")]
+fn test_profile_validate_rejects_name_and_file_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ci.toml");
+    std::fs::write(&path, VALID_PROFILE).unwrap();
+    let output = sandlock_bin()
+        .args([
+            "profile",
+            "validate",
+            "build",
+            "--file",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "validate with both name and --file should fail"
+    );
+    assert!(
+        stderr.contains("not both"),
+        "stderr should reject both targets: {stderr}"
+    );
+}
+
+#[test]
+#[cfg(feature = "profiles")]
+fn test_profile_validate_toml_syntax_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.toml");
+    std::fs::write(&path, "[filesystem\nread = [\"/usr\"]\n").unwrap();
+    let output = sandlock_bin()
+        .args(["profile", "validate", "--file", path.to_str().unwrap()])
+        .output()
+        .expect("failed to run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "syntax error should fail");
+    assert!(
+        stderr.contains("broken.toml"),
+        "stderr should name the file: {stderr}"
+    );
+    assert!(
+        stderr.contains("TOML parse error"),
+        "stderr should report a TOML parse error: {stderr}"
+    );
+}
+
+#[test]
+#[cfg(feature = "profiles")]
+fn test_profile_validate_unknown_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unknown.toml");
+    std::fs::write(&path, format!("{VALID_PROFILE}\n[limits]\nbogus = 1\n")).unwrap();
+    let output = sandlock_bin()
+        .args(["profile", "validate", "--file", path.to_str().unwrap()])
+        .output()
+        .expect("failed to run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "unknown field should fail");
+    assert!(
+        stderr.contains("unknown.toml"),
+        "stderr should name the file: {stderr}"
+    );
+    assert!(
+        stderr.contains("unknown field") && stderr.contains("bogus"),
+        "stderr should identify the unknown field: {stderr}"
+    );
+}
+
+#[test]
+#[cfg(feature = "profiles")]
+fn test_profile_validate_invalid_value() {
+    let home = tempfile::tempdir().unwrap();
+    write_named_profile(home.path(), "badcpu", "[limits]\ncpu = 200\n");
+    let output = sandlock_bin()
+        .env("HOME", home.path())
+        .args(["profile", "validate", "badcpu"])
+        .output()
+        .expect("failed to run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "invalid cpu value should fail");
+    assert!(
+        stderr.contains("badcpu"),
+        "stderr should name the profile: {stderr}"
+    );
+    assert!(
+        stderr.contains("invalid value") || stderr.contains("cpu"),
+        "stderr should identify the problem: {stderr}"
+    );
+}
+
+#[test]
+#[cfg(feature = "profiles")]
+fn test_profile_show_and_delete_missing_name_profile() {
+    let home = tempfile::tempdir().unwrap();
+    for action in ["show", "delete"] {
+        let output = sandlock_bin()
+            .env("HOME", home.path())
+            .args(["profile", action, "ghost"])
+            .output()
+            .expect("failed to run");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "profile {action} for a missing profile should fail"
+        );
+        assert!(
+            stderr.contains("ghost"),
+            "stderr for {action} should name the profile: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn test_no_args_shows_help() {
     let output = sandlock_bin().output().expect("failed to run");
