@@ -285,6 +285,11 @@ type Sandbox struct {
 	HTTPPorts   []uint16 // ports to intercept (defaults to 80, plus 443 with a CA)
 	HTTPCAFile  string   // PEM CA certificate for HTTPS MITM
 	HTTPKeyFile string   // PEM CA private key (required with HTTPCAFile)
+	// HTTPInjectCA lists trust bundles that get the MITM CA's certificate
+	// appended when the sandboxed process opens them; the files on disk do not
+	// change. Without HTTPCAFile, sandlock generates a CA for the run.
+	HTTPInjectCA []string
+	HTTPCAOut    string // write the MITM CA's public certificate (PEM) to this path
 
 	// Resource limits.
 	MaxMemory    string   // e.g. "512M"; empty = unlimited

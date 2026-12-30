@@ -75,10 +75,26 @@ func TestParseProfileReportsCoreErrors(t *testing.T) {
 	}
 }
 
-func TestParseProfileRefusesFieldsGoCannotExpress(t *testing.T) {
-	_, err := sandlock.ParseProfile("[config]\nhttp_inject_ca = [\"/etc/ssl/ca.pem\"]\n[http]\nallow = [\"GET example.com/*\"]\n")
-	if err == nil || !strings.Contains(err.Error(), "http_inject_ca") {
-		t.Fatalf("got %v, want the unsupported field named", err)
+func TestParseProfileReadsCAFields(t *testing.T) {
+	t.Setenv("HOME", "/home/alice")
+	sb, err := sandlock.ParseProfile(`
+[config]
+http_inject_ca = ["/etc/ssl/ca.pem", "${HOME}/ca.pem"]
+http_ca_out = "${HOME}/mitm.pem"
+
+[http]
+allow = ["GET example.com/*"]
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &sandlock.Sandbox{
+		HTTPAllow:    []string{"GET example.com/*"},
+		HTTPInjectCA: []string{"/etc/ssl/ca.pem", "/home/alice/ca.pem"},
+		HTTPCAOut:    "/home/alice/mitm.pem",
+	}
+	if !reflect.DeepEqual(sb, want) {
+		t.Fatalf("got  %+v\nwant %+v", sb, want)
 	}
 }
 

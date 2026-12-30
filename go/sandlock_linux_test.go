@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -165,6 +166,56 @@ func TestRunNULRejected(t *testing.T) {
 	sb := &sandlock.Sandbox{}
 	if _, err := sb.Run(context.Background(), "echo", "a\x00b"); err != sandlock.ErrInvalidString {
 		t.Fatalf("err = %v, want ErrInvalidString", err)
+	}
+}
+
+func TestCAFieldsNULRejected(t *testing.T) {
+	for _, sb := range []*sandlock.Sandbox{
+		{HTTPInjectCA: []string{"/ok.pem", "/a\x00b"}},
+		{HTTPCAOut: "/a\x00b"},
+	} {
+		if _, err := sb.Run(context.Background(), "true"); err != sandlock.ErrInvalidString {
+			t.Fatalf("err = %v, want ErrInvalidString", err)
+		}
+	}
+}
+
+func TestHTTPInjectCAReachesTheTrustBundles(t *testing.T) {
+	requireLandlock(t)
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "first.pem"), filepath.Join(dir, "second.pem")
+	out := filepath.Join(dir, "mitm.pem")
+	must(t, os.WriteFile(first, []byte("FIRST\n"), 0o644))
+	must(t, os.WriteFile(second, []byte("SECOND\n"), 0o644))
+	sb := &sandlock.Sandbox{
+		FSReadable:   append([]string{dir}, rootfs...),
+		HTTPAllow:    []string{"GET */*"},
+		HTTPInjectCA: []string{first, second},
+		HTTPCAOut:    out,
+	}
+	for bundle, original := range map[string]string{first: "FIRST\n", second: "SECOND\n"} {
+		res, err := sb.Run(context.Background(), "cat", bundle)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !res.Success {
+			t.Fatalf("exit=%d stderr=%q", res.ExitCode, res.Stderr)
+		}
+		// Each run generates its own CA, so compare with this run's export.
+		ca, err := os.ReadFile(out)
+		must(t, err)
+		if !strings.Contains(string(ca), "BEGIN CERTIFICATE") || strings.Contains(string(ca), "PRIVATE KEY") {
+			t.Fatalf("HTTPCAOut must hold only the public certificate, got %q", ca)
+		}
+		got := string(res.Stdout)
+		if !strings.HasPrefix(got, original) || !strings.Contains(got, strings.TrimSpace(string(ca))) {
+			t.Fatalf("sandboxed bundle = %q, want %q followed by the CA %q", got, original, ca)
+		}
+		onDisk, err := os.ReadFile(bundle)
+		must(t, err)
+		if string(onDisk) != original {
+			t.Fatalf("bundle on disk changed to %q", onDisk)
+		}
 	}
 }
 
