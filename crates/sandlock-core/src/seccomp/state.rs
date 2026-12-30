@@ -140,6 +140,9 @@ pub struct PerProcessState {
     /// Credited back to the global total when the address space goes away
     /// (exec replaces it, or the process exits).
     pub mem_charged: u64,
+    /// Seeded random bytes, from the first request on. Like the memory
+    /// charge, only the thread-group leader's entry carries it.
+    pub(crate) random: Option<crate::random::ProcessStream>,
 }
 
 // ============================================================
@@ -367,16 +370,19 @@ impl ProcessIndex {
     /// space — charging each thread separately would let every thread's
     /// first brk go free and would credit a live heap back when one
     /// thread exits. Falls back to the task's own entry when the leader
-    /// is untracked.
+    /// is untracked. A thread without an entry of its own (see `cwd_cell`)
+    /// still gets its leader's.
     pub fn addr_space_state(&self, pid: i32) -> Option<Arc<AsyncMutex<PerProcessState>>> {
+        let tgid = self.tgid_of(pid).or_else(|| read_tgid_of_tid(pid))?;
         let guard = self.inner.read().ok()?;
-        let entry = guard.get(&pid)?;
-        if entry.tgid != pid {
-            if let Some(leader) = guard.get(&entry.tgid) {
-                return Some(Arc::clone(&leader.state));
-            }
-        }
+        let entry = guard.get(&tgid).or_else(|| guard.get(&pid))?;
         Some(Arc::clone(&entry.state))
+    }
+
+    /// Nearest tracked ancestor of `pid`. A forked child that has made no
+    /// notified syscall is untracked, so the direct parent may be missing.
+    pub(crate) fn tracked_parent(&self, pid: i32) -> Option<i32> {
+        std::iter::successors(read_ppid(pid), |&p| read_ppid(p)).find(|&p| self.contains(p))
     }
 
     /// Cheap tracked-process test — used by /proc virtualization to
@@ -661,15 +667,15 @@ impl NetworkState {
 pub struct TimeRandomState {
     /// Clock offset for time virtualization.
     pub time_offset: Option<i64>,
-    /// Deterministic PRNG state (seeded from policy).
-    pub random_state: Option<rand_chacha::ChaCha8Rng>,
+    /// Per-process random streams (seeded from policy).
+    pub(crate) random_streams: Option<crate::random::RandomStreams>,
 }
 
 impl TimeRandomState {
-    pub fn new(time_offset: Option<i64>, random_state: Option<rand_chacha::ChaCha8Rng>) -> Self {
+    pub fn new(time_offset: Option<i64>, random_seed: Option<u64>) -> Self {
         Self {
             time_offset,
-            random_state,
+            random_streams: random_seed.map(crate::random::RandomStreams::new),
         }
     }
 }
@@ -922,11 +928,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unregistered_thread_uses_its_leader_cwd() {
+    fn an_unregistered_thread_uses_its_leader_state() {
         // pidfd_open on a non-leader tid needs PIDFD_THREAD (Linux 6.9), so
         // register_pid_if_new can leave a thread without an entry of its own.
-        // It still shares the leader's fs_struct, so its chdir must land in
-        // the leader's cell rather than vanish.
+        // It still shares the leader's fs_struct and address space, so its
+        // chdir, memory charge and random stream must land in the leader's
+        // entry rather than vanish.
         let leader = unsafe { libc::getpid() };
         let idx = ProcessIndex::new();
         idx.register(leader).expect("leader registers");
@@ -945,6 +952,9 @@ mod tests {
         idx.set_virtual_cwd(tid, PathBuf::from("/workspace"));
         assert_eq!(idx.virtual_cwd(tid), Some(PathBuf::from("/workspace")));
         assert_eq!(idx.virtual_cwd(leader), Some(PathBuf::from("/workspace")));
+
+        let state = idx.addr_space_state(tid).expect("leader's state");
+        assert!(Arc::ptr_eq(&state, &idx.addr_space_state(leader).unwrap()));
 
         let _ = stop_tx.send(());
         thread.join().unwrap();
