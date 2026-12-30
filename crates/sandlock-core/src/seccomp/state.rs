@@ -698,9 +698,35 @@ impl TimeRandomState {
 /// NFS-export ops are absent); the rare path that still fails captures no
 /// identity and relies on the always-on path prefix.
 #[derive(Default)]
+struct DeniedInner {
+    /// Original paths passed to `deny()`, mapped to `(distinct_canonical_path, file_id)`
+    /// captured at deny-time so `allow()` removes only what that entry recorded even if a
+    /// symlink is later retargeted or deleted.
+    entries: HashMap<String, (Option<String>, Option<FileId>)>,
+    /// Active denied path prefixes (lexical origins + distinct canonical forms),
+    /// reference-counted across `entries`.
+    paths: HashMap<String, usize>,
+    /// Active denied file identities, reference-counted across `entries`.
+    ids: HashMap<FileId, usize>,
+}
+
+#[derive(Default)]
 pub struct DeniedSet {
-    paths: std::sync::RwLock<HashSet<String>>,
-    ids: std::sync::RwLock<HashSet<FileId>>,
+    inner: std::sync::RwLock<DeniedInner>,
+}
+
+fn dec_count<K, Q>(map: &mut HashMap<K, usize>, key: &Q)
+where
+    K: Eq + std::hash::Hash + std::borrow::Borrow<Q>,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    if let Some(count) = map.get_mut(key) {
+        if *count <= 1 {
+            map.remove(key);
+        } else {
+            *count -= 1;
+        }
+    }
 }
 
 /// A file's stable identity: its kernel file handle, keyed by the superblock
@@ -745,63 +771,156 @@ pub(crate) fn file_id_of_fd(fd: std::os::unix::io::RawFd) -> Option<FileId> {
     })
 }
 
-impl DeniedSet {
-    /// Deny `path` (and its subtree, by prefix). Also captures the file's
-    /// handle identity if it exists now, so the deny still applies after the
-    /// file is hardlinked or renamed to a non-denied name.
-    pub fn deny(&self, path: &str) {
-        if let Ok(mut p) = self.paths.write() {
-            p.insert(path.to_string());
-        }
-        if let Some(id) = file_id_of_path(path) {
-            if let Ok(mut i) = self.ids.write() {
-                i.insert(id);
+/// Identity of the directory entry `(dirfd, name)` without following a final
+/// symlink. Used for `rename` targets so renaming a symlink that points to a
+/// denied file only inspects the link inode itself, while hardlinks still share
+/// the target inode identity.
+pub(crate) fn file_id_at_nofollow(
+    dirfd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+) -> Option<FileId> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return None;
+    }
+    let (handle_type, handle) = crate::sys::fs::file_handle(dirfd, name, 0)?;
+    Some(FileId {
+        dev: st.st_dev as u64,
+        handle_type,
+        handle,
+    })
+}
+
+/// Canonicalize `path` if it exists, or canonicalize its deepest existing
+/// ancestor and re-append the trailing normal components so denies written
+/// through a symlinked parent also match resolved paths even before the leaf
+/// is created.
+fn canonicalize_best_effort(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut cur = path;
+    let mut tail = Vec::new();
+    loop {
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+        if let Ok(mut base) = std::fs::canonicalize(cur) {
+            for comp in tail.into_iter().rev() {
+                if comp == std::ffi::OsStr::new("..") {
+                    return None;
+                }
+                if comp != std::ffi::OsStr::new(".") {
+                    base.push(comp);
+                }
             }
+            return Some(base);
+        }
+    }
+}
+
+impl DeniedSet {
+    /// Deny `path` (and its subtree, by prefix). Also records the canonical
+    /// form when it resolves through a symlink and captures the file's handle
+    /// identity if it exists now, so the deny still applies after the file is
+    /// hardlinked, accessed through the resolved target, or renamed.
+    pub fn deny(&self, path: &str) {
+        let canon = canonicalize_best_effort(std::path::Path::new(path))
+            .and_then(|c| c.into_os_string().into_string().ok())
+            .filter(|c| c != path);
+        let id = file_id_of_path(path);
+        if let Ok(mut inner) = self.inner.write() {
+            if let Some((old_canon, old_id)) = inner.entries.remove(path) {
+                dec_count(&mut inner.paths, path);
+                if let Some(ref c) = old_canon {
+                    dec_count(&mut inner.paths, c);
+                }
+                if let Some(ref fid) = old_id {
+                    dec_count(&mut inner.ids, fid);
+                }
+            }
+            *inner.paths.entry(path.to_string()).or_insert(0) += 1;
+            if let Some(ref c) = canon {
+                *inner.paths.entry(c.clone()).or_insert(0) += 1;
+            }
+            if let Some(ref fid) = id {
+                *inner.ids.entry(fid.clone()).or_insert(0) += 1;
+            }
+            inner.entries.insert(path.to_string(), (canon, id));
         }
     }
 
-    /// Stop denying `path`, dropping its captured identity too (best-effort:
-    /// only if the path still resolves). A leftover identity would only ever
-    /// over-deny, which is fail-safe.
+    /// Stop denying `path`, decrementing reference counts for the canonical
+    /// form and file identity captured when `path` was denied so shared targets
+    /// remain denied while another alias is active and retargeted or deleted
+    /// symlinks still clean up accurately.
     pub fn allow(&self, path: &str) {
-        if let Ok(mut p) = self.paths.write() {
-            p.remove(path);
-        }
-        if let Some(id) = file_id_of_path(path) {
-            if let Ok(mut i) = self.ids.write() {
-                i.remove(&id);
+        if let Ok(mut inner) = self.inner.write() {
+            if let Some((old_canon, old_id)) = inner.entries.remove(path) {
+                dec_count(&mut inner.paths, path);
+                if let Some(ref c) = old_canon {
+                    dec_count(&mut inner.paths, c);
+                }
+                if let Some(ref fid) = old_id {
+                    dec_count(&mut inner.ids, fid);
+                }
             }
         }
     }
 
     /// True if `path` is at or beneath a denied path (lexical prefix).
     pub fn is_path_denied(&self, path: &str) -> bool {
-        self.paths.read().map_or(false, |denied| {
+        self.inner.read().is_ok_and(|inner| {
             let path = std::path::Path::new(path);
-            denied
-                .iter()
+            inner
+                .paths
+                .keys()
                 .any(|d| path.starts_with(std::path::Path::new(d)))
+        })
+    }
+
+    /// True if `path` is an ancestor of (or equal to) any denied path.
+    ///
+    /// Renaming an ancestor directory would move nested denied paths to a
+    /// new lexical location outside their prefix rules, so rename syscalls
+    /// must reject targets matching this predicate.
+    pub fn is_ancestor_of_denied(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        self.inner.read().is_ok_and(|inner| {
+            let path = std::path::Path::new(path);
+            inner
+                .paths
+                .keys()
+                .any(|d| std::path::Path::new(d).starts_with(path))
         })
     }
 
     /// True if `id` is a denied file identity (catches hardlinks, renames, and
     /// pre-existing aliases regardless of the path used).
     pub(crate) fn is_id_denied(&self, id: &FileId) -> bool {
-        self.ids.read().map_or(false, |s| s.contains(id))
+        self.inner
+            .read()
+            .is_ok_and(|inner| inner.ids.contains_key(id))
     }
 
     /// Whether any deny rule is in effect.
     pub fn is_empty(&self) -> bool {
-        self.paths.read().map_or(true, |p| p.is_empty())
-            && self.ids.read().map_or(true, |i| i.is_empty())
+        self.inner
+            .read()
+            .map_or(true, |inner| inner.paths.is_empty() && inner.ids.is_empty())
     }
 
     /// Snapshot of the currently-denied path prefixes (sorted, deduped).
     /// Used by the control-socket `config` verb to reflect dynamic
     /// `policy_fn`-issued `deny_path()` calls in the effective policy.
     pub fn denied_paths(&self) -> Vec<String> {
-        self.paths.read().map_or(Vec::new(), |p| {
-            let mut v: Vec<String> = p.iter().cloned().collect();
+        self.inner.read().map_or(Vec::new(), |inner| {
+            let mut v: Vec<String> = inner.paths.keys().cloned().collect();
             v.sort();
             v.dedup();
             v
@@ -841,6 +960,11 @@ impl PolicyFnState {
     /// Check if a path is at or beneath a denied path.
     pub fn is_path_denied(&self, path: &str) -> bool {
         self.denied.is_path_denied(path)
+    }
+
+    /// Check if a path is an ancestor of (or equal to) any denied path.
+    pub fn is_ancestor_of_denied(&self, path: &str) -> bool {
+        self.denied.is_ancestor_of_denied(path)
     }
 
     /// Check if an opened file's handle identity is denied.
@@ -1229,5 +1353,149 @@ mod tests {
         let layers =
             ns.effective_network_policy(std::process::id(), crate::sandbox::Protocol::Tcp, None);
         assert!(layers.denies_everything());
+    }
+
+    #[test]
+    fn denied_set_detects_ancestor_paths_component_wise() {
+        let denied = DeniedSet::default();
+        denied.deny("/ws/parent/secretdir");
+
+        assert!(denied.is_ancestor_of_denied("/ws/parent"));
+        assert!(denied.is_ancestor_of_denied("/ws/parent/"));
+        assert!(denied.is_ancestor_of_denied("/ws"));
+        assert!(denied.is_ancestor_of_denied("/ws/parent/secretdir"));
+
+        assert!(!denied.is_ancestor_of_denied("/ws/parent2"));
+        assert!(!denied.is_ancestor_of_denied("/ws/sibling"));
+        assert!(!denied.is_ancestor_of_denied("/ws/parent/secretdir/s.txt"));
+        assert!(!denied.is_ancestor_of_denied(""));
+    }
+
+    #[test]
+    fn file_id_at_nofollow_matches_hardlink_not_symlink() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("target.txt");
+        let hard = tmp.path().join("hard.txt");
+        let sym = tmp.path().join("sym.txt");
+        std::fs::write(&target, "secret").unwrap();
+        std::fs::hard_link(&target, &hard).unwrap();
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+
+        let Some(target_id) = file_id_of_path(&target.to_string_lossy()) else {
+            return;
+        };
+        let c_dir = std::ffi::CString::new(tmp.path().as_os_str().as_bytes()).unwrap();
+        let raw_fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_fd >= 0);
+        let dirfd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let c_hard = std::ffi::CString::new("hard.txt").unwrap();
+        let c_sym = std::ffi::CString::new("sym.txt").unwrap();
+        assert!(file_id_at_nofollow(dirfd.as_raw_fd(), &c_hard) == Some(target_id.clone()));
+        assert!(file_id_at_nofollow(dirfd.as_raw_fd(), &c_sym) != Some(target_id));
+    }
+
+    #[test]
+    fn denied_set_records_and_removes_canonical_symlink_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let real = root.join("real");
+        let secretdir = real.join("secretdir");
+        let ws = root.join("ws");
+        let link = ws.join("link");
+        std::fs::create_dir_all(&secretdir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let alias_existing = link.join("secretdir");
+        let alias_missing = link.join("nonexistent");
+        let real_missing = real.join("nonexistent");
+
+        let denied = DeniedSet::default();
+        denied.deny(&alias_existing.to_string_lossy());
+        denied.deny(&alias_missing.to_string_lossy());
+
+        assert!(denied.is_path_denied(&secretdir.join("s.txt").to_string_lossy()));
+        assert!(denied.is_ancestor_of_denied(&real.to_string_lossy()));
+        assert!(denied.is_ancestor_of_denied(&link.to_string_lossy()));
+        assert!(denied.is_path_denied(&real_missing.join("f.txt").to_string_lossy()));
+        assert!(denied.is_ancestor_of_denied(&real_missing.to_string_lossy()));
+
+        denied.allow(&alias_existing.to_string_lossy());
+        denied.allow(&alias_missing.to_string_lossy());
+        assert!(!denied.is_path_denied(&secretdir.join("s.txt").to_string_lossy()));
+        assert!(!denied.is_ancestor_of_denied(&real.to_string_lossy()));
+        assert!(!denied.is_path_denied(&real_missing.to_string_lossy()));
+        assert!(denied.is_empty());
+    }
+
+    #[test]
+    fn denied_set_refcounts_shared_canonical_and_retargeted_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let real = root.join("real");
+        let other = root.join("other");
+        let secretdir = real.join("secretdir");
+        let ws = root.join("ws");
+        let link_a = ws.join("link_a");
+        let link_b = ws.join("link_b");
+        std::fs::create_dir_all(&secretdir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(&real, &link_a).unwrap();
+        std::os::unix::fs::symlink(&real, &link_b).unwrap();
+
+        let alias_a = link_a.join("secretdir").to_string_lossy().into_owned();
+        let alias_b = link_b.join("secretdir").to_string_lossy().into_owned();
+        let canon = secretdir.to_string_lossy().into_owned();
+        let secret_id = file_id_of_path(&canon);
+
+        // Two aliases + duplicate deny of alias_a: allowing alias_a must keep
+        // the shared canonical path, ancestor, and file identity denied.
+        let denied = DeniedSet::default();
+        denied.deny(&alias_a);
+        denied.deny(&alias_a);
+        denied.deny(&alias_b);
+        denied.allow(&alias_a);
+
+        assert!(!denied.is_path_denied(&alias_a));
+        assert!(denied.is_path_denied(&alias_b));
+        assert!(denied.is_path_denied(&secretdir.join("s.txt").to_string_lossy()));
+        assert!(denied.is_ancestor_of_denied(&real.to_string_lossy()));
+        if let Some(ref fid) = secret_id {
+            assert!(denied.is_id_denied(fid));
+        }
+
+        denied.allow(&alias_b);
+        assert!(!denied.is_path_denied(&secretdir.join("s.txt").to_string_lossy()));
+        if let Some(ref fid) = secret_id {
+            assert!(!denied.is_id_denied(fid));
+        }
+        assert!(denied.is_empty());
+
+        // Retargeting/removing link_a after deny must still remove the exact
+        // canonical path and identity captured at deny-time.
+        denied.deny(&alias_a);
+        std::fs::remove_file(&link_a).unwrap();
+        std::os::unix::fs::symlink(&other, &link_a).unwrap();
+        denied.allow(&alias_a);
+        assert!(!denied.is_path_denied(&secretdir.join("s.txt").to_string_lossy()));
+        if let Some(ref fid) = secret_id {
+            assert!(!denied.is_id_denied(fid));
+        }
+        assert!(denied.is_empty());
+
+        denied.deny(&alias_a);
+        std::fs::remove_file(&link_a).unwrap();
+        denied.allow(&alias_a);
+        assert!(denied.is_empty());
     }
 }
