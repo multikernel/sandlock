@@ -525,6 +525,29 @@ fn test_learn_captures_bind() {
     );
 }
 
+/// A port learned into a profile that allows every port must leave it loadable.
+#[test]
+fn test_learn_merge_keeps_bind_wildcard_loadable() {
+    let profile = tempfile::NamedTempFile::new().expect("tempfile");
+    std::fs::write(profile.path(), "[network]\nallow_bind = [\"*\"]\n").expect("write profile");
+    let script = "import socket; s = socket.socket(); s.bind(('127.0.0.1', 19877)); s.close()";
+    let learn = sandlock_bin()
+        .args(["learn", "--merge"])
+        .arg(profile.path())
+        .args(["--", "python3", "-c", script])
+        .output()
+        .expect("failed to run sandlock learn --merge");
+    assert!(
+        learn.status.success(),
+        "merge failed: {}",
+        String::from_utf8_lossy(&learn.stderr)
+    );
+    let merged = std::fs::read_to_string(profile.path()).expect("read merged profile");
+    let (sandbox, _) = sandlock_core::profile::parse_profile(&merged)
+        .unwrap_or_else(|e| panic!("merged profile does not load: {e}\n{merged}"));
+    assert!(sandbox.net_allow_bind.is_all(), "{merged}");
+}
+
 /// AF_UNIX named bind: the socket path's parent directory is recorded in writes
 #[test]
 fn test_learn_captures_unix_bind() {

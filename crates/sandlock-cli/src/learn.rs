@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use sandlock_core::policy_fn::{PolicyFn, SyscallEvent, Verdict};
-use sandlock_core::profile::{FilesystemSection, ProfileInput};
+use sandlock_core::profile::{FilesystemSection, PortSpec, ProfileInput};
 use sandlock_core::sandbox::BranchAction;
-use sandlock_core::Sandbox;
+use sandlock_core::{BindPorts, Sandbox};
 
 /// Protected: no legitimate sandboxed workload needs a recursive grant here.
 /// Write grants on these are skipped + error. Read collapse never fires here.
@@ -806,7 +806,7 @@ pub async fn run(args: LearnArgs) -> Result<()> {
         .lock()
         .unwrap()
         .iter()
-        .map(|&p| sandlock_core::profile::PortSpec::Port(p))
+        .map(|&p| PortSpec::Port(p))
         .collect();
 
     let http_reqs: Vec<String> = observer
@@ -893,27 +893,9 @@ pub async fn run(args: LearnArgs) -> Result<()> {
         allow_set.extend(existing.network.allow.iter().cloned());
         profile_out.network.allow = allow_set.into_iter().collect();
 
-        // Union allow_bind: preserve PortSpec verbatim (ranges, named specs).
-        // Dedup by canonical string: Port(n) -> "n", Spec(s) -> s.
-        let port_key = |p: &sandlock_core::profile::PortSpec| -> String {
-            match p {
-                sandlock_core::profile::PortSpec::Port(n) => n.to_string(),
-                sandlock_core::profile::PortSpec::Spec(s) => s.clone(),
-            }
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut merged_bind: Vec<sandlock_core::profile::PortSpec> = Vec::new();
-        for p in observed
-            .network
-            .allow_bind
-            .iter()
-            .chain(existing.network.allow_bind.iter())
-        {
-            if seen.insert(port_key(p)) {
-                merged_bind.push(p.clone());
-            }
-        }
-        profile_out.network.allow_bind = merged_bind;
+        profile_out.network.allow_bind =
+            merge_allow_bind(&observed.network.allow_bind, &existing.network.allow_bind)
+                .map_err(|e| anyhow!("failed to merge into {}: {e}", merge_path.display()))?;
 
         // Limits: take the max of old vs observed.
         profile_out.limits.memory = max_bytesize(
@@ -986,6 +968,36 @@ pub async fn run(args: LearnArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Existing entries stay verbatim, and only ports they do not cover are added:
+/// a port listed next to `"*"` makes the profile fail to load.
+fn merge_allow_bind(observed: &[PortSpec], existing: &[PortSpec]) -> Result<Vec<PortSpec>> {
+    let allowed_by = |entry: &PortSpec| -> Result<BindPorts> {
+        let builder = Sandbox::builder();
+        let builder = match entry {
+            PortSpec::Port(p) => builder.net_allow_bind_port(*p),
+            PortSpec::Spec(s) => builder.net_allow_bind(s),
+        };
+        Ok(builder.build()?.net_allow_bind)
+    };
+    let covered = existing
+        .iter()
+        .map(allowed_by)
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut merged = existing.to_vec();
+    for entry in observed {
+        let is_covered = covered.iter().any(|allowed| match (allowed, entry) {
+            (BindPorts::All, _) => true,
+            (BindPorts::Ports(ports), PortSpec::Port(p)) => ports.contains(p),
+            (BindPorts::Ports(_), PortSpec::Spec(_)) => false,
+        });
+        if !is_covered {
+            merged.push(entry.clone());
+        }
+    }
+    Ok(merged)
 }
 
 /// Parse a bytesize string like "128M", "1G", "512K" into bytes, with the
@@ -1066,6 +1078,27 @@ mod tests {
             max_bytesize(Some("1048576"), Some("2M")).as_deref(),
             Some("2M")
         );
+    }
+
+    #[test]
+    fn merge_allow_bind_adds_only_uncovered_ports() {
+        let port = PortSpec::Port;
+        let spec = |s: &str| PortSpec::Spec(s.into());
+        let cases = [
+            (vec![spec("*")], vec![port(8080)], vec![spec("*")]),
+            (
+                vec![spec("9000-9005,7000"), port(8080)],
+                vec![port(7000), port(8080), port(9003), port(9006)],
+                vec![spec("9000-9005,7000"), port(8080), port(9006)],
+            ),
+            (vec![], vec![port(8080)], vec![port(8080)]),
+            (vec![spec("*")], vec![], vec![spec("*")]),
+        ];
+        for (existing, observed, want) in cases {
+            let merged = merge_allow_bind(&observed, &existing).unwrap();
+            assert_eq!(merged, want, "{observed:?} into {existing:?}");
+        }
+        assert!(merge_allow_bind(&[port(8080)], &[spec("nope")]).is_err());
     }
 
     #[test]
