@@ -19,7 +19,11 @@ enum Command {
     /// Run a command in a sandbox
     Run(RunArgs),
     /// Check kernel feature support
-    Check,
+    Check {
+        /// Output JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// List all running sandboxes
     Ps,
     /// Show effective policy for a running sandbox
@@ -265,6 +269,44 @@ struct LearnArgs {
     cmd: Vec<String>,
 }
 
+/// What `sandlock check --json` prints.
+#[derive(serde::Serialize)]
+struct CheckReport {
+    /// The host's Landlock ABI version, `None` when Landlock is unavailable.
+    landlock_abi: Option<u32>,
+    min_landlock_abi: u32,
+    /// Whether the host has the minimum ABI version.
+    supported: bool,
+    arch: &'static str,
+    protections: Vec<ProtectionReport>,
+}
+
+#[derive(serde::Serialize)]
+struct ProtectionReport {
+    name: sandlock_core::Protection,
+    min_abi: u32,
+    available: bool,
+}
+
+impl CheckReport {
+    fn new(landlock_abi: Option<u32>) -> Self {
+        let has = |min_abi| landlock_abi.is_some_and(|v| v >= min_abi);
+        CheckReport {
+            landlock_abi,
+            min_landlock_abi: sandlock_core::MIN_LANDLOCK_ABI,
+            supported: has(sandlock_core::MIN_LANDLOCK_ABI),
+            arch: std::env::consts::ARCH,
+            protections: sandlock_core::Protection::all()
+                .map(|p| ProtectionReport {
+                    name: p,
+                    min_abi: p.min_abi(),
+                    available: has(p.min_abi()),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct SandboxStatus {
     exit_code: i32,
@@ -399,7 +441,12 @@ async fn main() -> Result<()> {
             println!("Killed sandbox '{}'", name);
         }
 
-        Command::Check => {
+        Command::Check { json: true } => {
+            let report = CheckReport::new(sandlock_core::landlock_abi_version().ok());
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+
+        Command::Check { json: false } => {
             println!("Kernel feature support:");
             match sandlock_core::landlock_abi_version() {
                 Ok(v) => {
@@ -1445,6 +1492,34 @@ fn proc_cmdline(pid: i32) -> Option<String> {
         } else {
             Some(joined)
         }
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::CheckReport;
+
+    #[test]
+    fn check_report_without_landlock_has_a_null_abi() {
+        let json = serde_json::to_value(CheckReport::new(None)).unwrap();
+        assert!(json["landlock_abi"].is_null());
+        assert_eq!(json["supported"], false);
+        for p in json["protections"].as_array().unwrap() {
+            assert_eq!(p["available"], false, "{p}");
+        }
+    }
+
+    #[test]
+    fn check_report_compares_each_protection_with_the_host_abi() {
+        let json = serde_json::to_value(CheckReport::new(Some(4))).unwrap();
+        assert_eq!(json["landlock_abi"], 4);
+        let protections = json["protections"].as_array().unwrap();
+        let available = |name: &str| {
+            let p = protections.iter().find(|p| p["name"] == name).unwrap();
+            p["available"].as_bool().unwrap()
+        };
+        assert!(available("NetTcp"), "requires v4");
+        assert!(!available("FsIoctlDev"), "requires v5");
     }
 }
 
