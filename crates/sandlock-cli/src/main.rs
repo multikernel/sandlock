@@ -135,6 +135,8 @@ struct RunArgs {
     #[arg(long = "profile-file", value_name = "PATH", conflicts_with = "profile")]
     profile_file: Option<PathBuf>,
 
+    /// Write how the command ended to this file descriptor, as one line of
+    /// JSON: exit_code, plus signal or timeout when one ended it
     #[arg(long = "status-fd", value_name = "FD")]
     status_fd: Option<i32>,
 
@@ -270,6 +272,38 @@ struct SandboxStatus {
     exit_code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     signal: Option<i32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    timeout: bool,
+}
+
+impl From<&sandlock_core::ExitStatus> for SandboxStatus {
+    fn from(status: &sandlock_core::ExitStatus) -> Self {
+        use sandlock_core::ExitStatus;
+        let (exit_code, signal) = match status {
+            ExitStatus::Code(c) => (*c, None),
+            ExitStatus::Signal(s) => (-1, Some(*s)),
+            ExitStatus::Killed => (-1, None),
+            ExitStatus::Timeout => (TIMEOUT_EXIT_CODE, None),
+        };
+        SandboxStatus {
+            exit_code,
+            signal,
+            timeout: matches!(status, ExitStatus::Timeout),
+        }
+    }
+}
+
+/// Matches timeout(1).
+const TIMEOUT_EXIT_CODE: i32 = 124;
+
+fn write_status(fd: i32, status: &sandlock_core::ExitStatus) {
+    use std::io::Write as _;
+    use std::os::unix::io::FromRawFd;
+    if let Ok(json) = serde_json::to_string(&SandboxStatus::from(status)) {
+        // The caller owns the fd, so it must stay open.
+        let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        let _ = writeln!(file, "{}", json);
+    }
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -950,7 +984,10 @@ async fn run_command(args: RunArgs) -> Result<i32> {
             Ok(r) => r?,
             Err(_) => {
                 eprintln!("sandlock: timeout after {}s", secs);
-                return Ok(124);
+                if let Some(fd) = args.status_fd {
+                    write_status(fd, &sandlock_core::ExitStatus::Timeout);
+                }
+                return Ok(TIMEOUT_EXIT_CODE);
             }
         }
     } else {
@@ -969,24 +1006,7 @@ async fn run_command(args: RunArgs) -> Result<i32> {
     }
 
     if let Some(fd) = args.status_fd {
-        use sandlock_core::ExitStatus as SandlockExitStatus;
-        use std::io::Write as _;
-        use std::os::unix::io::FromRawFd;
-        let (code, signal) = match &result.exit_status {
-            SandlockExitStatus::Code(c) => (*c, None),
-            SandlockExitStatus::Signal(s) => (-1, Some(*s)),
-            SandlockExitStatus::Killed => (-1, None),
-            SandlockExitStatus::Timeout => (-1, None),
-        };
-        let status = SandboxStatus {
-            exit_code: code,
-            signal,
-        };
-        if let Ok(json) = serde_json::to_string(&status) {
-            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-            let _ = writeln!(file, "{}", json);
-            std::mem::forget(file); // Don't close the fd
-        }
+        write_status(fd, &result.exit_status);
     }
 
     let exit_code = result.code().unwrap_or(1);
