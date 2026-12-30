@@ -40,6 +40,11 @@ enum Command {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// Manage cached images
+    Image {
+        #[command(subcommand)]
+        action: ImageAction,
+    },
     /// Observe a workload and emit a sandlock profile
     Learn(LearnArgs),
 }
@@ -212,6 +217,12 @@ enum ProfileAction {
     Show { name: String },
     /// Delete a profile
     Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum ImageAction {
+    /// List cached images
+    List,
 }
 
 /// Arguments for the `learn` subcommand.
@@ -511,6 +522,37 @@ async fn main() -> Result<()> {
                 println!("Deleted profile '{}'", name);
             }
         },
+
+        Command::Image { action } => {
+            #[cfg(not(feature = "image"))]
+            {
+                let _ = action;
+                return Err(anyhow!(
+                    "image support is disabled; enable the image feature"
+                ));
+            }
+            #[cfg(feature = "image")]
+            match action {
+                ImageAction::List => {
+                    let images = sandlock_core::image::list(None)?;
+                    if images.is_empty() {
+                        println!("No cached images.");
+                    } else {
+                        let now = std::time::SystemTime::now();
+                        println!("{:<12}  {:>9}  {}", "DIGEST", "SIZE", "UNPACKED");
+                        for img in &images {
+                            let short_digest = &img.digest[..12.min(img.digest.len())];
+                            println!(
+                                "{:<12}  {:>9}  {}",
+                                short_digest,
+                                format_image_size(img.size),
+                                format_image_age(img.unpacked, now),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
@@ -1534,6 +1576,38 @@ mod render_tests {
     }
 }
 
+#[cfg(feature = "image")]
+fn format_image_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64 / 1024.0;
+    let mut idx = 0;
+    while val >= 1023.95 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    format!("{val:.1} {}", UNITS[idx])
+}
+
+#[cfg(feature = "image")]
+fn format_image_age(unpacked: std::time::SystemTime, now: std::time::SystemTime) -> String {
+    let Ok(elapsed) = now.duration_since(unpacked) else {
+        return "just now".to_string();
+    };
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        "<1m ago".to_string()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
 #[cfg(test)]
 mod ps_tests {
     use super::stat_starttime;
@@ -1545,5 +1619,50 @@ mod ps_tests {
             let stat = format!("42 ({comm}) {tail}");
             assert_eq!(stat_starttime(&stat), Some(987654), "comm {comm:?}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "image"))]
+mod image_tests {
+    use super::{format_image_age, format_image_size};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn formats_image_sizes() {
+        assert_eq!(format_image_size(0), "0 B");
+        assert_eq!(format_image_size(512), "512 B");
+        assert_eq!(format_image_size(1024), "1.0 KB");
+        assert_eq!(format_image_size(1536), "1.5 KB");
+        assert_eq!(format_image_size(1024 * 1024 - 1), "1.0 MB");
+        assert_eq!(format_image_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_image_size(1024 * 1024 * 1024 - 1), "1.0 GB");
+        assert_eq!(format_image_size(1024 * 1024 * 1024), "1.0 GB");
+        assert_eq!(format_image_size(2 * 1024 * 1024 * 1024 * 1024), "2.0 TB");
+    }
+
+    #[test]
+    fn formats_image_ages() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        assert_eq!(
+            format_image_age(now + Duration::from_secs(5), now),
+            "just now"
+        );
+        assert_eq!(format_image_age(now, now), "<1m ago");
+        assert_eq!(
+            format_image_age(now - Duration::from_secs(59), now),
+            "<1m ago"
+        );
+        assert_eq!(
+            format_image_age(now - Duration::from_secs(60), now),
+            "1m ago"
+        );
+        assert_eq!(
+            format_image_age(now - Duration::from_secs(3600), now),
+            "1h ago"
+        );
+        assert_eq!(
+            format_image_age(now - Duration::from_secs(86400), now),
+            "1d ago"
+        );
     }
 }

@@ -259,6 +259,19 @@ Ports show as `virtual→real` (UDP ports as `virtual/udp→real`) when
 Sandboxes created with SDK registration disabled do not appear here and
 cannot be killed by name. Registration is enabled by default.
 
+## Managing cached images
+
+`sandlock image list` lists unpacked container images in the cache
+directory (`$XDG_CACHE_HOME/sandlock/images`, default
+`~/.cache/sandlock/images`), newest first.
+
+```
+$ sandlock image list
+DIGEST             SIZE  UNPACKED
+b2c3d4e5f6a7   184.2 MB  3m ago
+a1b2c3d4e5f6    12.5 KB  2d ago
+```
+
 ## Generating a profile
 
 `sandlock learn` runs a workload under observation and emits a profile
