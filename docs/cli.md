@@ -18,6 +18,10 @@ sandlock run -r /usr -r /lib -r /lib64 -r /bin -r /etc -w /tmp -- /bin/sh
 # Resource limits + timeout
 sandlock run -m 512M -P 20 -t 30 -- ./compute.sh
 
+# Report how the command ended as a line of JSON on a descriptor of your choice:
+# {"exit_code":0}, {"exit_code":-1,"signal":11} or {"exit_code":124,"timeout":true}
+sandlock run -t 30 --status-fd 3 -- ./compute.sh 3>status.json
+
 # Background jobs end when the command exits; -j/--wait-jobs keeps them
 # running, still confined, until they finish. The exit status stays the
 # command's, and -t or Ctrl-C ends the jobs too.

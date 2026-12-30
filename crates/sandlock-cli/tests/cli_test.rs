@@ -207,19 +207,37 @@ fn test_cpu_cores_flag_accepted() {
     );
 }
 
-#[test]
-fn test_status_fd_flag_accepted() {
-    // Just verify the flag is accepted without error
-    let bin = env!("CARGO_BIN_EXE_sandlock");
-    let output = std::process::Command::new(bin)
-        .args(["run", "--help"])
+/// Run `cmd` with the status sent to stdout, which `cmd` must leave empty.
+fn run_status_fd(options: &[&str], cmd: &[&str]) -> (Option<i32>, String) {
+    let mut args = vec![
+        "run", "-r", "/usr", "-r", "/lib", "-r", "/lib64", "-r", "/bin", "-r", "/etc",
+    ];
+    args.extend(["--status-fd", "1"]);
+    args.extend(options);
+    args.push("--");
+    args.extend(cmd);
+    let output = sandlock_bin()
+        .args(args_for_host(&args))
         .output()
         .expect("failed to run sandlock");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("--status-fd"),
-        "help should mention --status-fd"
-    );
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn test_status_fd_reports_exit_code() {
+    let (code, status) = run_status_fd(&[], &["sh", "-c", "exit 7"]);
+    assert_eq!(code, Some(7));
+    assert_eq!(status, "{\"exit_code\":7}\n");
+}
+
+#[test]
+fn test_status_fd_reports_timeout() {
+    let (code, status) = run_status_fd(&["-t", "1"], &["sleep", "30"]);
+    assert_eq!(code, Some(124));
+    assert_eq!(status, "{\"exit_code\":124,\"timeout\":true}\n");
 }
 
 #[test]
