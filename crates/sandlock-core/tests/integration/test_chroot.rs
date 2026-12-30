@@ -2964,3 +2964,25 @@ async fn test_chroot_create_uses_the_callers_mode_and_umask() {
     }
     cleanup_rootfs(&rootfs);
 }
+
+/// Where a rootfs was unpacked must not reach the seed.
+#[tokio::test]
+async fn test_chroot_random_seed_ignores_rootfs_location() {
+    let mut runs = Vec::new();
+    for name in ["seed-here", "seed-there"] {
+        let rootfs = build_test_rootfs(name);
+        let mut policy = minimal_exec_policy(&rootfs)
+            .random_seed(42)
+            .build()
+            .unwrap();
+        let result = policy
+            .run(&["rootfs-helper", "cat", "/dev/urandom"])
+            .await
+            .unwrap();
+        assert!(result.success(), "{}", result.stderr_str().unwrap_or(""));
+        runs.push(result.stdout.unwrap());
+        cleanup_rootfs(&rootfs);
+    }
+    assert!(!runs[0].is_empty());
+    assert!(runs[0] == runs[1], "the rootfs path changed the bytes");
+}

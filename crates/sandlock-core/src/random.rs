@@ -18,6 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 
+use crate::chroot::dispatch::ChrootCtx;
 use crate::dirents::fnv1a;
 use crate::seccomp::ctx::SupervisorCtx;
 use crate::seccomp::notif::{write_child_mem, NotifAction};
@@ -119,10 +120,13 @@ fn lineage(processes: &ProcessIndex, pid: i32) -> u64 {
 }
 
 /// The directory `pid` believes it is in. The kernel's answer may name a COW
-/// upper directory, whose path is new on every run.
+/// upper directory, whose path is new on every run, or the chroot's location
+/// on the host.
 async fn sandbox_cwd(ctx: &SupervisorCtx, pid: i32) -> PathBuf {
-    if let Some(cwd) = ctx.processes.virtual_cwd(pid) {
-        return cwd;
+    if ctx.policy.chroot_root.is_some() {
+        return ChrootCtx::new(&ctx.policy, &ctx.processes)
+            .virtual_cwd(pid)
+            .unwrap_or_default();
     }
     let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
     #[cfg(feature = "cow")]

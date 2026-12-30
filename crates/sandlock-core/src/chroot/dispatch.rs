@@ -218,6 +218,19 @@ impl ChrootCtx<'_> {
     fn host_to_virtual(&self, host_path: &Path) -> Option<PathBuf> {
         crate::chroot::resolve::host_to_virtual(self.root, self.mounts, host_path)
     }
+
+    /// The virtual cwd of a task.
+    ///
+    /// The supervisor's own notion wins: since chdir is serviced without moving
+    /// the child's real cwd, `/proc/<pid>/cwd` still points wherever exec left
+    /// it. That kernel value is the right answer only for a task that has never
+    /// moved, which is exactly when nothing is tracked.
+    pub(crate) fn virtual_cwd(&self, pid: i32) -> Option<PathBuf> {
+        self.processes.virtual_cwd(pid).or_else(|| {
+            let host_cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+            self.host_to_virtual(&host_cwd)
+        })
+    }
 }
 
 // ============================================================
@@ -266,22 +279,6 @@ fn canon_proc_self(virtual_path: &str, pid: u32) -> String {
         }
     }
     virtual_path.to_string()
-}
-
-/// The virtual cwd of the calling task.
-///
-/// The supervisor's own notion wins: since chdir is serviced without moving
-/// the child's real cwd, `/proc/<pid>/cwd` still points wherever exec left
-/// it. That kernel value is the right answer only for a task that has never
-/// moved, which is exactly when nothing is tracked.
-fn virtual_cwd_of(notif: &SeccompNotif, ctx: &ChrootCtx<'_>) -> Option<PathBuf> {
-    if let Ok(pid) = i32::try_from(notif.pid) {
-        if let Some(cwd) = ctx.processes.virtual_cwd(pid) {
-            return Some(cwd);
-        }
-    }
-    let host_cwd = std::fs::read_link(format!("/proc/{}/cwd", notif.pid)).ok()?;
-    ctx.host_to_virtual(&host_cwd)
 }
 
 /// Record the calling task's new virtual cwd.
@@ -411,7 +408,7 @@ fn build_virtual_path(
     } else {
         let dirfd32 = dirfd as i32;
         let base_virtual = if dirfd32 == libc::AT_FDCWD {
-            virtual_cwd_of(notif, ctx)?
+            ctx.virtual_cwd(notif.pid as i32)?
         } else {
             let base_host =
                 std::fs::read_link(format!("/proc/{}/fd/{}", notif.pid, dirfd32)).ok()?;
@@ -1168,7 +1165,7 @@ fn open_exec_by_path(
         rel_path
     } else {
         let base = match dirfd {
-            libc::AT_FDCWD => virtual_cwd_of(notif, ctx),
+            libc::AT_FDCWD => ctx.virtual_cwd(notif.pid as i32),
             _ => std::fs::read_link(format!("/proc/{}/fd/{}", notif.pid, dirfd))
                 .ok()
                 .and_then(|host| ctx.host_to_virtual(&host)),
@@ -2121,15 +2118,7 @@ pub(crate) async fn handle_chroot_readlink(
     // never fall back to the host path the link actually points at.
     if let Some((pid, tail)) = proc_cwd_link_pid(&path) {
         if tail.is_empty() {
-            let cwd = ctx
-                .processes
-                .virtual_cwd(pid)
-                .or_else(|| {
-                    std::fs::read_link(format!("/proc/{}/cwd", pid))
-                        .ok()
-                        .and_then(|host| ctx.host_to_virtual(&host))
-                })
-                .unwrap_or_else(|| PathBuf::from("/"));
+            let cwd = ctx.virtual_cwd(pid).unwrap_or_else(|| PathBuf::from("/"));
             return write_target(cwd.to_string_lossy().as_bytes());
         }
     }
@@ -2569,7 +2558,9 @@ pub(crate) async fn handle_chroot_getcwd(
     let buf_addr = notif.data.args[0];
     let buf_size = (notif.data.args[1] & 0xFFFFFFFF) as usize;
 
-    let virtual_cwd = virtual_cwd_of(notif, ctx).unwrap_or_else(|| PathBuf::from("/"));
+    let virtual_cwd = ctx
+        .virtual_cwd(notif.pid as i32)
+        .unwrap_or_else(|| PathBuf::from("/"));
     let cwd_str = virtual_cwd.to_string_lossy();
     let cwd_bytes = cwd_str.as_bytes();
 
