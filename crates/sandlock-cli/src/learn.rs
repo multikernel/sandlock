@@ -979,7 +979,7 @@ fn merge_allow_bind(observed: &[PortSpec], existing: &[PortSpec]) -> Result<Vec<
             PortSpec::Port(p) => builder.net_allow_bind_port(*p),
             PortSpec::Spec(s) => builder.net_allow_bind(s),
         };
-        Ok(builder.build()?.net_allow_bind)
+        Ok(builder.build()?.net_allow_bind.clone())
     };
     let covered = existing
         .iter()
