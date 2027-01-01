@@ -3,9 +3,11 @@
 // sends responses.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -537,15 +539,16 @@ pub(crate) fn is_path_denied_for_notif(
 /// symlinks, and symlink chains that resolve to a denied file.
 fn is_denied_with_symlink_resolve(
     policy_fn_state: &super::state::PolicyFnState,
-    path: &str,
+    path: impl AsRef<std::path::Path>,
 ) -> bool {
+    let path = path.as_ref();
     // Check the literal (lexically normalized) path first.
-    if policy_fn_state.is_path_denied(path) {
+    if policy_fn_state.is_path_denied_os(path) {
         return true;
     }
     // Follow symlinks and re-check against denied entries.
     if let Ok(real) = std::fs::canonicalize(path) {
-        if policy_fn_state.is_path_denied(&real.to_string_lossy()) {
+        if policy_fn_state.is_path_denied_os(&real) {
             return true;
         }
         // Identity check: catches a denied file reached via a hardlink or a
@@ -553,7 +556,7 @@ fn is_denied_with_symlink_resolve(
         // but the file identity is. Best-effort here (path-based precheck);
         // the race-free authority is the fd identity check in the on-behalf
         // open.
-        if let Some(id) = super::state::file_id_of_path(&real.to_string_lossy()) {
+        if let Some(id) = super::state::file_id_of_path(&real) {
             if policy_fn_state.is_id_denied(&id) {
                 return true;
             }
@@ -2302,17 +2305,30 @@ fn syscall_category(nr: i64) -> Option<crate::policy_fn::SyscallCategory> {
 }
 
 /// Read a NUL-terminated path from child memory (up to PATH_MAX bytes).
-fn read_path_for_event(notif: &SeccompNotif, addr: u64, notif_fd: RawFd) -> Option<String> {
+///
+/// Linux paths are bytes, not UTF-8. Returning `None` for a non-UTF-8 name
+/// used to skip the deny check, so a file whose name held a raw `0xff` under
+/// a denied directory could still be opened.
+fn read_path_bytes_for_event(notif: &SeccompNotif, addr: u64, notif_fd: RawFd) -> Option<Vec<u8>> {
     if addr == 0 {
         return None;
     }
     let bytes =
         read_child_mem(notif_fd, notif.id, notif.pid, addr, libc::PATH_MAX as usize).ok()?;
     let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8(bytes[..nul].to_vec()).ok()
+    Some(bytes[..nul].to_vec())
 }
 
-fn normalize_path(path: &std::path::Path) -> String {
+/// UTF-8 view of a path argument, for observation. Deny checks use the bytes.
+fn read_path_for_event(notif: &SeccompNotif, addr: u64, notif_fd: RawFd) -> Option<String> {
+    String::from_utf8(read_path_bytes_for_event(notif, addr, notif_fd)?).ok()
+}
+
+fn path_from_bytes(bytes: &[u8]) -> &std::path::Path {
+    std::path::Path::new(OsStr::from_bytes(bytes))
+}
+
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
     let mut normalized = PathBuf::new();
@@ -2334,20 +2350,22 @@ fn normalize_path(path: &std::path::Path) -> String {
 
     if normalized.as_os_str().is_empty() {
         if absolute {
-            "/".into()
+            PathBuf::from("/")
         } else {
-            ".".into()
+            PathBuf::from(".")
         }
     } else {
-        normalized.to_string_lossy().into_owned()
+        normalized
     }
 }
 
-fn resolve_at_path_for_event(notif: &SeccompNotif, dirfd: i64, path: &str) -> Option<String> {
-    use std::path::Path;
-
-    if Path::new(path).is_absolute() {
-        return Some(normalize_path(Path::new(path)));
+fn resolve_at_path_for_event(
+    notif: &SeccompNotif,
+    dirfd: i64,
+    path: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if path.is_absolute() {
+        return Some(normalize_path(path));
     }
 
     let dirfd32 = dirfd as i32;
@@ -2360,6 +2378,16 @@ fn resolve_at_path_for_event(notif: &SeccompNotif, dirfd: i64, path: &str) -> Op
     Some(normalize_path(&base.join(path)))
 }
 
+fn resolve_path_bytes_for_notif(
+    notif: &SeccompNotif,
+    addr: u64,
+    dirfd: i64,
+    notif_fd: RawFd,
+) -> Option<std::path::PathBuf> {
+    let bytes = read_path_bytes_for_event(notif, addr, notif_fd)?;
+    resolve_at_path_for_event(notif, dirfd, path_from_bytes(&bytes))
+}
+
 /// Resolve the primary path argument of a path-bearing syscall.
 ///
 /// Serves two callers with different scopes: `emit_policy_event` uses it for
@@ -2367,88 +2395,101 @@ fn resolve_at_path_for_event(notif: &SeccompNotif, dirfd: i64, path: &str) -> Op
 /// deny enforcement via `is_path_denied_for_notif` only ever sees syscalls in
 /// `fs_denied_path_syscalls` — adding a match arm here does NOT widen deny
 /// gating.
-fn resolve_path_for_notif(notif: &SeccompNotif, notif_fd: RawFd) -> Option<String> {
+fn resolve_path_for_notif(notif: &SeccompNotif, notif_fd: RawFd) -> Option<std::path::PathBuf> {
     let nr = notif.data.nr as i64;
     match nr {
         n if n == libc::SYS_openat || n == arch::SYS_OPENAT2 => {
             // openat(dirfd, pathname, flags, mode) and
             // openat2(dirfd, pathname, how, size) share (dirfd, pathname).
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[0] as i64, &path)
+            resolve_path_bytes_for_notif(
+                notif,
+                notif.data.args[1],
+                notif.data.args[0] as i64,
+                notif_fd,
+            )
         }
         n if Some(n) == arch::sys_open() || n == libc::SYS_execve => {
-            let path = read_path_for_event(notif, notif.data.args[0], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[0], libc::AT_FDCWD as i64, notif_fd)
         }
-        n if n == libc::SYS_execveat => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[0] as i64, &path)
-        }
+        n if n == libc::SYS_execveat => resolve_path_bytes_for_notif(
+            notif,
+            notif.data.args[1],
+            notif.data.args[0] as i64,
+            notif_fd,
+        ),
         // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
         // Check the source (old) path — deny if it's a denied file being linked away.
-        n if n == libc::SYS_linkat => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[0] as i64, &path)
-        }
+        n if n == libc::SYS_linkat => resolve_path_bytes_for_notif(
+            notif,
+            notif.data.args[1],
+            notif.data.args[0] as i64,
+            notif_fd,
+        ),
         // renameat2/renameat(olddirfd, oldpath, newdirfd, newpath[, flags])
         // Check the source (old) path — deny if a denied file is being renamed away.
         n if n == libc::SYS_renameat2 || Some(n) == arch::sys_renameat() => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[0] as i64, &path)
+            resolve_path_bytes_for_notif(
+                notif,
+                notif.data.args[1],
+                notif.data.args[0] as i64,
+                notif_fd,
+            )
         }
         // mkdirat(dirfd, pathname, mode)
-        n if n == libc::SYS_mkdirat => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[0] as i64, &path)
-        }
+        n if n == libc::SYS_mkdirat => resolve_path_bytes_for_notif(
+            notif,
+            notif.data.args[1],
+            notif.data.args[0] as i64,
+            notif_fd,
+        ),
         // mknodat(dirfd, pathname, mode, dev)
-        n if n == libc::SYS_mknodat => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[0] as i64, &path)
-        }
+        n if n == libc::SYS_mknodat => resolve_path_bytes_for_notif(
+            notif,
+            notif.data.args[1],
+            notif.data.args[0] as i64,
+            notif_fd,
+        ),
         // mknod(pathname, mode, dev), legacy, AT_FDCWD implied.
         n if Some(n) == arch::sys_mknod() => {
-            let path = read_path_for_event(notif, notif.data.args[0], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[0], libc::AT_FDCWD as i64, notif_fd)
         }
         // unlinkat(dirfd, pathname, flags)
-        n if n == libc::SYS_unlinkat => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[0] as i64, &path)
-        }
+        n if n == libc::SYS_unlinkat => resolve_path_bytes_for_notif(
+            notif,
+            notif.data.args[1],
+            notif.data.args[0] as i64,
+            notif_fd,
+        ),
         // symlinkat(target, newdirfd, linkpath): args[2] is the created symlink path.
         // args[0] is the target string (not a filesystem path to grant rights on).
-        n if n == libc::SYS_symlinkat => {
-            let path = read_path_for_event(notif, notif.data.args[2], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[1] as i64, &path)
-        }
+        n if n == libc::SYS_symlinkat => resolve_path_bytes_for_notif(
+            notif,
+            notif.data.args[2],
+            notif.data.args[1] as i64,
+            notif_fd,
+        ),
         // truncate(path, length): absolute path, no dirfd.
         n if n == libc::SYS_truncate => {
-            let path = read_path_for_event(notif, notif.data.args[0], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[0], libc::AT_FDCWD as i64, notif_fd)
         }
         // Legacy single-path variants: mkdir, rmdir, unlink share args[0]=path.
         n if Some(n) == arch::sys_mkdir()
             || Some(n) == arch::sys_rmdir()
             || Some(n) == arch::sys_unlink() =>
         {
-            let path = read_path_for_event(notif, notif.data.args[0], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[0], libc::AT_FDCWD as i64, notif_fd)
         }
         // symlink(target, linkpath): args[1] is the created symlink path.
         n if Some(n) == arch::sys_symlink() => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[1], libc::AT_FDCWD as i64, notif_fd)
         }
         // link(oldpath, newpath) — legacy, AT_FDCWD implied for both
         n if Some(n) == arch::sys_link() => {
-            let path = read_path_for_event(notif, notif.data.args[0], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[0], libc::AT_FDCWD as i64, notif_fd)
         }
         // rename(oldpath, newpath) — legacy, AT_FDCWD implied for both
         n if Some(n) == arch::sys_rename() => {
-            let path = read_path_for_event(notif, notif.data.args[0], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[0], libc::AT_FDCWD as i64, notif_fd)
         }
         _ => None,
     }
@@ -2457,30 +2498,37 @@ fn resolve_path_for_notif(notif: &SeccompNotif, notif_fd: RawFd) -> Option<Strin
 /// Resolve the second (destination) path for two-path syscalls.
 ///
 /// Returns `None` for syscalls that only have a single path argument.
-fn resolve_second_path_for_notif(notif: &SeccompNotif, notif_fd: RawFd) -> Option<String> {
+fn resolve_second_path_for_notif(
+    notif: &SeccompNotif,
+    notif_fd: RawFd,
+) -> Option<std::path::PathBuf> {
     let nr = notif.data.nr as i64;
     match nr {
         // renameat2/renameat(olddirfd, oldpath, newdirfd, newpath[, flags])
         n if n == libc::SYS_renameat2 || Some(n) == arch::sys_renameat() => {
-            let path = read_path_for_event(notif, notif.data.args[3], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[2] as i64, &path)
+            resolve_path_bytes_for_notif(
+                notif,
+                notif.data.args[3],
+                notif.data.args[2] as i64,
+                notif_fd,
+            )
         }
         // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
         // Destination of a hardlink to a denied file should also be denied
         // (prevents overwriting a denied file via linkat).
-        n if n == libc::SYS_linkat => {
-            let path = read_path_for_event(notif, notif.data.args[3], notif_fd)?;
-            resolve_at_path_for_event(notif, notif.data.args[2] as i64, &path)
-        }
+        n if n == libc::SYS_linkat => resolve_path_bytes_for_notif(
+            notif,
+            notif.data.args[3],
+            notif.data.args[2] as i64,
+            notif_fd,
+        ),
         // rename(oldpath, newpath) — legacy
         n if Some(n) == arch::sys_rename() => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[1], libc::AT_FDCWD as i64, notif_fd)
         }
         // link(oldpath, newpath) — legacy
         n if Some(n) == arch::sys_link() => {
-            let path = read_path_for_event(notif, notif.data.args[1], notif_fd)?;
-            resolve_at_path_for_event(notif, libc::AT_FDCWD as i64, &path)
+            resolve_path_bytes_for_notif(notif, notif.data.args[1], libc::AT_FDCWD as i64, notif_fd)
         }
         _ => None,
     }
@@ -2629,7 +2677,7 @@ fn read_exec_image(notif: &SeccompNotif, notif_fd: RawFd) -> ExecImage {
     };
     ExecImage {
         argv: read_argv_for_event(notif, argv_ptr, notif_fd),
-        path: resolve_path_for_notif(notif, notif_fd).map(std::path::PathBuf::from),
+        path: resolve_path_for_notif(notif, notif_fd),
     }
 }
 
@@ -2769,7 +2817,7 @@ async fn emit_policy_event(
     // openat/openat2/open: resolved path + flags.
     if nr == libc::SYS_openat || nr == arch::SYS_OPENAT2 || Some(nr) == arch::sys_open() {
         if let Some(open_args) = decode_open_args(notif, notif_fd) {
-            path = resolve_path_for_notif(notif, notif_fd).map(std::path::PathBuf::from);
+            path = resolve_path_for_notif(notif, notif_fd);
             flags = Some(open_args.flags);
         }
     }
@@ -2792,8 +2840,8 @@ async fn emit_policy_event(
         || Some(nr) == arch::sys_rename()
         || Some(nr) == arch::sys_renameat();
     if is_fs_mutating {
-        path = resolve_path_for_notif(notif, notif_fd).map(std::path::PathBuf::from);
-        path2 = resolve_second_path_for_notif(notif, notif_fd).map(std::path::PathBuf::from);
+        path = resolve_path_for_notif(notif, notif_fd);
+        path2 = resolve_second_path_for_notif(notif, notif_fd);
     }
 
     let sock_fd = if nr == libc::SYS_connect

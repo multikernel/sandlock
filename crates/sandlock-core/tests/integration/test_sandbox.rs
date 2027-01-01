@@ -1,4 +1,6 @@
 use sandlock_core::Sandbox;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 
 #[tokio::test]
 async fn test_echo() {
@@ -324,6 +326,83 @@ async fn test_nested_sandbox_via_cli() {
         stderr.contains("--no-supervisor"),
         "EBUSY error must hint at --no-supervisor; got stderr: {}",
         stderr
+    );
+}
+
+/// A deny is a path prefix, so it has to cover every name under that path,
+/// including names that are not valid UTF-8. The deny check used to drop a
+/// path it could not decode, and the open then went through.
+#[tokio::test]
+async fn test_fs_deny_covers_non_utf8_names() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let denied = tmp.path().join("secret");
+    std::fs::create_dir(&denied).unwrap();
+    std::fs::write(denied.join("plain"), "plain-secret").unwrap();
+    let hidden = denied.join(OsStr::from_bytes(b"\xff"));
+    std::fs::write(&hidden, "hidden-secret").unwrap();
+    let outside = tmp.path().join(OsStr::from_bytes(b"ok-\xfe"));
+    std::fs::write(&outside, "ok").unwrap();
+
+    let mut policy = Sandbox::builder()
+        .fs_read("/usr")
+        .fs_read("/lib")
+        .fs_read_if_exists("/lib64")
+        .fs_read("/bin")
+        .fs_read("/etc")
+        .fs_read("/proc")
+        .fs_read(tmp.path())
+        .fs_deny(&denied)
+        .build()
+        .unwrap();
+
+    fn py_bytes(path: &std::path::Path) -> String {
+        let mut out = String::from("b'");
+        for b in path.as_os_str().as_bytes() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+        out.push('\'');
+        out
+    }
+    let script = format!(
+        "import os\n\
+         def try_read(p):\n\
+         \x20   try:\n\
+         \x20       fd = os.open(p, os.O_RDONLY)\n\
+         \x20       data = os.read(fd, 64)\n\
+         \x20       os.close(fd)\n\
+         \x20       return b'OPEN:' + data\n\
+         \x20   except OSError as e:\n\
+         \x20       return b'FAIL:' + str(e.errno).encode()\n\
+         print(try_read({}).decode())\n\
+         print(try_read({}).decode())\n\
+         print(try_read({}).decode())\n",
+        py_bytes(&denied.join("plain")),
+        py_bytes(&hidden),
+        py_bytes(&outside),
+    );
+    let result = policy.run(&["python3", "-c", &script]).await.unwrap();
+    let stdout = String::from_utf8_lossy(result.stdout.as_deref().unwrap_or_default());
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "probe output: {stdout:?} stderr: {:?}",
+        result.stderr
+    );
+    assert!(
+        lines[0].starts_with("FAIL:"),
+        "UTF-8 name under fs_deny must stay denied, got {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("FAIL:"),
+        "non-UTF-8 name under fs_deny must be denied, got {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].starts_with("OPEN:"),
+        "non-UTF-8 name outside fs_deny must still open, got {}",
+        lines[2]
     );
 }
 
