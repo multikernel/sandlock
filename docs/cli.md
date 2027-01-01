@@ -232,6 +232,16 @@ sandlock run -p build        # uses [program].exec + args
 sandlock run -p build -- make test  # trailing command overrides [program]
 ```
 
+Validate a saved profile by name, or a profile file with `--file PATH`,
+without launching a sandbox. A valid profile prints a confirmation and exits
+0. A TOML syntax error, unknown field, or invalid value prints an error naming
+the profile or file to stderr and exits non-zero:
+
+```bash
+sandlock profile validate build
+sandlock profile validate --file ./ci.toml
+```
+
 ## Managing running sandboxes
 
 `sandlock ps` lists every running sandbox with its uptime, port mappings,

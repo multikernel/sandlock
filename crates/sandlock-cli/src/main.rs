@@ -219,6 +219,14 @@ enum ProfileAction {
     Show { name: String },
     /// Delete a profile
     Delete { name: String },
+    /// Validate a profile without launching a sandbox
+    Validate {
+        /// Profile name from ~/.config/sandlock/profiles
+        name: Option<String>,
+        /// Validate a profile file at PATH
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -547,13 +555,42 @@ async fn main() -> Result<()> {
             }
             ProfileAction::Show { name } => {
                 let path = profile::profile_dir()?.join(format!("{}.toml", name));
-                let content = std::fs::read_to_string(&path)?;
+                let content = std::fs::read_to_string(&path)
+                    .map_err(|e| anyhow!("profile '{}': {}", name, e))?;
                 println!("{}", content);
             }
             ProfileAction::Delete { name } => {
                 let path = profile::profile_dir()?.join(format!("{}.toml", name));
-                std::fs::remove_file(&path)?;
+                std::fs::remove_file(&path).map_err(|e| anyhow!("profile '{}': {}", name, e))?;
                 println!("Deleted profile '{}'", name);
+            }
+            ProfileAction::Validate { name, file } => {
+                let (label, content) = match (name, file) {
+                    (Some(name), None) => {
+                        let path = profile::profile_dir()?.join(format!("{}.toml", name));
+                        let content = std::fs::read_to_string(&path)
+                            .map_err(|e| anyhow!("profile '{}': {}", name, e))?;
+                        (format!("profile '{}'", name), content)
+                    }
+                    (None, Some(path)) => {
+                        let content = std::fs::read_to_string(&path)
+                            .map_err(|e| anyhow!("profile file '{}': {}", path.display(), e))?;
+                        (format!("profile file '{}'", path.display()), content)
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(anyhow!(
+                        "profile validate: specify either a profile name or --file PATH, not both"
+                    ))
+                    }
+                    (None, None) => {
+                        return Err(anyhow!(
+                            "profile validate: specify a profile name or --file PATH"
+                        ))
+                    }
+                };
+                profile::resolve_profile(&content)
+                    .map_err(|e| anyhow!("invalid {}: {}", label, e))?;
+                println!("{} is valid", label);
             }
         },
 
