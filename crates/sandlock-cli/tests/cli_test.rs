@@ -1097,3 +1097,57 @@ fn test_dry_run_reports_changes_and_writes_nothing() {
         "change list missing from stderr: {stderr}"
     );
 }
+
+#[test]
+#[cfg(feature = "image")]
+fn test_image_list_with_xdg_cache_home() {
+    let cache_home = tempfile::tempdir().expect("tempdir");
+
+    let empty = sandlock_bin()
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .args(["image", "list"])
+        .output()
+        .expect("failed to run sandlock image list");
+    assert!(
+        empty.status.success(),
+        "empty image list failed: {}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&empty.stdout),
+        "No cached images.\n"
+    );
+
+    let digest = "a".repeat(64);
+    let img_dir = cache_home.path().join("sandlock/images").join(&digest);
+    std::fs::create_dir_all(img_dir.join("rootfs")).expect("create rootfs");
+    std::fs::write(img_dir.join("config.json"), b"{}").expect("write config.json");
+    std::fs::write(img_dir.join("rootfs/data.bin"), vec![0u8; 2046]).expect("write data.bin");
+
+    let populated = sandlock_bin()
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .args(["image", "list"])
+        .output()
+        .expect("failed to run sandlock image list");
+    assert!(
+        populated.status.success(),
+        "populated image list failed: {}",
+        String::from_utf8_lossy(&populated.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&populated.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "expected header + 1 image row: {stdout}");
+    assert!(
+        lines[0].contains("DIGEST") && lines[0].contains("SIZE") && lines[0].contains("UNPACKED")
+    );
+    assert!(
+        lines[1].starts_with(&digest[..12]),
+        "unexpected row: {}",
+        lines[1]
+    );
+    assert!(
+        lines[1].contains("2.0 KB"),
+        "expected 2.0 KB size: {}",
+        lines[1]
+    );
+}

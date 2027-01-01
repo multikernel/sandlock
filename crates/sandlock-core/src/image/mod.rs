@@ -290,27 +290,13 @@ impl Cache {
             let meta = match fs::symlink_metadata(entry_path.join(CONFIG_FILE)) {
                 Ok(meta) if meta.file_type().is_file() => meta,
                 Ok(_) => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
             };
             match fs::symlink_metadata(entry_path.join("rootfs")) {
                 Ok(rootfs_meta) if rootfs_meta.file_type().is_dir() => {}
                 Ok(_) => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
             }
             let unpacked = meta.modified().map_err(SandboxRuntimeError::Io)?;
@@ -403,40 +389,19 @@ fn dir_size(path: &Path) -> io::Result<u64> {
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                continue
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
         for entry in entries {
             let entry = match entry {
                 Ok(e) => e,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
             let entry_path = entry.path();
             let meta = match fs::symlink_metadata(&entry_path) {
                 Ok(m) => m,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
             let ft = meta.file_type();
@@ -850,8 +815,12 @@ mod tests {
     }
 
     #[test]
-    fn list_skips_unreadable_subdirectories() {
+    fn list_errors_on_unreadable_subdirectories() {
         use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let digest = "6".repeat(64);
@@ -864,8 +833,11 @@ mod tests {
         let res = list(Some(tmp.path()));
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let images = res.unwrap();
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].digest, digest);
+        match res.unwrap_err() {
+            SandlockError::Runtime(SandboxRuntimeError::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("expected PermissionDenied IO error, got {other:?}"),
+        }
     }
 }
