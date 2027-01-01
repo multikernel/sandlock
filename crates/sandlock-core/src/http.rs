@@ -149,9 +149,17 @@ impl HttpRule {
 /// `example.com` and resolves to the same addresses, so the request host
 /// passes `verify_host` either way; a rule has to cover both spellings or
 /// `Host: evil.com.` walks past `--http-deny "* evil.com/*"`.
+///
+/// IPv6 literals are compared without brackets. The proxy passes
+/// `Authority::host()`, which keeps them (`[::1]`), while a rule may spell
+/// the same address as `::1`.
 fn same_host(a: &str, b: &str) -> bool {
     fn strip(h: &str) -> &str {
-        h.strip_suffix('.').unwrap_or(h)
+        let h = h.strip_suffix('.').unwrap_or(h);
+        h.strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .filter(|inner| !inner.is_empty())
+            .unwrap_or(h)
     }
     strip(a).eq_ignore_ascii_case(strip(b))
 }
@@ -443,6 +451,22 @@ mod tests {
     }
 
     #[test]
+    fn matches_ipv6_host_with_or_without_brackets() {
+        // The proxy hands the ACL `Authority::host()`, which keeps the
+        // brackets on an IPv6 literal (`[::1]`). A rule written as `::1` is
+        // the same address, so both spellings have to match or
+        // `--http-deny "* ::1/*"` never fires.
+        let rule = HttpRule::parse("GET ::1/foo").unwrap();
+        assert!(rule.matches("GET", "::1", "/foo"));
+        assert!(rule.matches("GET", "[::1]", "/foo"));
+        let rule = HttpRule::parse("GET [::1]/foo").unwrap();
+        assert!(rule.matches("GET", "[::1]", "/foo"));
+        assert!(rule.matches("GET", "::1", "/foo"));
+        assert!(!rule.matches("GET", "[::2]", "/foo"));
+        assert!(!rule.matches("GET", "::2", "/foo"));
+    }
+
+    #[test]
     fn matches_prefix_rule_on_the_directory_itself() {
         // `/admin/` names the directory `/admin/*` covers, however it is
         // spelled; `/admin` and `/administrator/` are other paths.
@@ -646,6 +670,30 @@ mod tests {
         let deny = vec![HttpRule::parse("* evil.com/*").unwrap()];
         assert!(!http_acl_check(&[], &deny, "GET", "evil.com.", "/"));
         assert!(http_acl_check(&[], &deny, "GET", "good.com.", "/"));
+    }
+
+    #[test]
+    fn acl_deny_matches_unbracketed_ipv6_rule_to_bracketed_request_host() {
+        // A child that connects to ::1 sends `Host: [::1]`. The deny rule
+        // `::1` has to catch that, or the request is allowed whenever no
+        // allow rule is set.
+        let deny = vec![HttpRule::parse("* ::1/admin/*").unwrap()];
+        assert!(!http_acl_check(
+            &[],
+            &deny,
+            "GET",
+            "[::1]",
+            "/admin/settings"
+        ));
+        assert!(http_acl_check(&[], &deny, "GET", "[::1]", "/public"));
+        let deny = vec![HttpRule::parse("* [::1]/admin/*").unwrap()];
+        assert!(!http_acl_check(
+            &[],
+            &deny,
+            "GET",
+            "[::1]",
+            "/admin/settings"
+        ));
     }
 
     #[test]
