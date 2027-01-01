@@ -514,6 +514,12 @@ fn parse_cpuset(s: &str) -> Option<Vec<u32>> {
                 if end < start {
                     return None;
                 }
+                // A range is expanded one CPU at a time. "0-4294967295" would
+                // walk every u32 and stall container create, so a span wider
+                // than any real cpuset is treated as malformed and dropped.
+                if end - start >= 1_048_576 {
+                    return None;
+                }
                 for c in start..=end {
                     cores.insert(c);
                 }
@@ -984,6 +990,21 @@ mod tests {
         assert_eq!(parse_cpuset("x"), None);
         assert_eq!(parse_cpuset("1-"), None);
         assert_eq!(parse_cpuset("3-1"), None); // reversed range
+    }
+
+    #[test]
+    fn parse_cpuset_rejects_a_range_too_wide_to_expand() {
+        // Expanding "0-5000000" builds millions of CPU ids and stalls create.
+        // A range that wide is not a usable cpuset, so it is dropped like any
+        // other malformed cpuset.
+        let start = std::time::Instant::now();
+        assert!(parse_cpuset("0-5000000").is_none());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "wide cpuset range took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(parse_cpuset("0-3,7"), Some(vec![0, 1, 2, 3, 7]));
     }
 
     #[test]
