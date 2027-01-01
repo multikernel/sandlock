@@ -6,6 +6,7 @@
 //! path opens through it (see issue #112).
 
 use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::Path;
 
@@ -115,11 +116,12 @@ fn read_umask(pid: u32) -> Option<u32> {
 /// [`openat2_in_root_with_resolve`] for an open that may create the file.
 pub(crate) fn create_in_root(
     root: &Path,
-    path: &str,
+    path: impl AsRef<Path>,
     flags: i32,
     mode: CreateMode,
     resolve: u64,
 ) -> Result<RawFd, i32> {
+    let path = path.as_ref();
     let open = |flags| openat2_in_root_with_resolve(root, path, flags, mode.bits, resolve);
     if mode.stripped == 0 {
         return open(flags);
@@ -144,7 +146,7 @@ pub(crate) fn create_in_root(
 /// inherent in userspace path walking.
 pub(crate) fn openat2_in_root(
     root: &Path,
-    path: &str,
+    path: impl AsRef<Path>,
     flags: i32,
     mode: u32,
 ) -> Result<RawFd, i32> {
@@ -160,12 +162,12 @@ pub(crate) fn openat2_in_root(
 /// looser, so the sandbox's own confinement still holds whatever is added.
 pub(crate) fn openat2_in_root_with_resolve(
     root: &Path,
-    path: &str,
+    path: impl AsRef<Path>,
     flags: i32,
     mode: u32,
     extra_resolve: u64,
 ) -> Result<RawFd, i32> {
-    let c_root = CString::new(root.to_str().unwrap_or("")).map_err(|_| libc::EINVAL)?;
+    let c_root = CString::new(root.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
     let root_fd = unsafe {
         libc::open(
             c_root.as_ptr(),
@@ -176,8 +178,10 @@ pub(crate) fn openat2_in_root_with_resolve(
         return Err(last_errno(libc::EIO));
     }
 
-    let rel_path = path.strip_prefix('/').unwrap_or(path);
-    let rel_path = if rel_path.is_empty() { "." } else { rel_path };
+    let path = path.as_ref();
+    let bytes = path.as_os_str().as_bytes();
+    let rel_path = bytes.strip_prefix(b"/").unwrap_or(bytes);
+    let rel_path = if rel_path.is_empty() { b"." } else { rel_path };
     let c_path = CString::new(rel_path).map_err(|_| {
         unsafe { libc::close(root_fd) };
         libc::EINVAL

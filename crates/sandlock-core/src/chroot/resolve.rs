@@ -1,28 +1,31 @@
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::sys::fs::openat2_in_root;
 
 /// Collapse `..` components clamping at `/` (pivot_root semantics).
 /// Always returns an absolute path under `/`.
-pub fn confine(virtual_path: &str) -> PathBuf {
-    let mut components: Vec<&str> = Vec::new();
+///
+/// Components are bytes. A name that is not UTF-8 is still one component,
+/// and dropping it would send the lookup somewhere else.
+pub fn confine(virtual_path: impl AsRef<Path>) -> PathBuf {
+    let bytes = virtual_path.as_ref().as_os_str().as_bytes();
+    let mut components: Vec<&[u8]> = Vec::new();
 
-    // Split on '/' and process each component
-    for part in virtual_path.split('/') {
+    for part in bytes.split(|b| *b == b'/') {
         match part {
-            "" | "." => {}
-            ".." => {
+            b"" | b"." => {}
+            b".." => {
                 components.pop();
             }
-            other => {
-                components.push(other);
-            }
+            other => components.push(other),
         }
     }
 
     let mut result = PathBuf::from("/");
     for c in components {
-        result.push(c);
+        result.push(OsStr::from_bytes(c));
     }
     result
 }
@@ -75,7 +78,11 @@ pub fn host_to_virtual(
 ///
 /// Self-referential symlinks (e.g. `rootfs/bin → /bin`) return `ELOOP` and
 /// are treated as resolution failures — such rootfs layouts are unsupported.
-pub fn resolve_in_root(chroot_root: &Path, child_path: &str) -> Option<(PathBuf, PathBuf)> {
+pub fn resolve_in_root(
+    chroot_root: &Path,
+    child_path: impl AsRef<Path>,
+) -> Option<(PathBuf, PathBuf)> {
+    let child_path = child_path.as_ref();
     if let Some(result) = resolve_existing_in_root(chroot_root, child_path) {
         return Some(result);
     }
@@ -99,8 +106,9 @@ pub fn resolve_in_root(chroot_root: &Path, child_path: &str) -> Option<(PathBuf,
 /// since a name that does not exist yet cannot be walked to.
 pub fn resolve_in_root_nofollow(
     chroot_root: &Path,
-    child_path: &str,
+    child_path: impl AsRef<Path>,
 ) -> Option<(PathBuf, PathBuf)> {
+    let child_path = child_path.as_ref();
     let confined = confine(child_path);
     // "/" has no final component to leave unresolved.
     let Some(file_name) = confined.file_name() else {
@@ -110,7 +118,7 @@ pub fn resolve_in_root_nofollow(
 
     match openat2_in_root(
         chroot_root,
-        parent.to_str()?,
+        parent,
         libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
         0,
     ) {
@@ -138,9 +146,14 @@ pub fn resolve_in_root_nofollow(
 /// must already exist.
 pub fn resolve_existing_in_root(
     chroot_root: &Path,
-    child_path: &str,
+    child_path: impl AsRef<Path>,
 ) -> Option<(PathBuf, PathBuf)> {
-    match openat2_in_root(chroot_root, child_path, libc::O_PATH | libc::O_CLOEXEC, 0) {
+    match openat2_in_root(
+        chroot_root,
+        child_path.as_ref(),
+        libc::O_PATH | libc::O_CLOEXEC,
+        0,
+    ) {
         Ok(fd) => {
             let host_path = std::fs::read_link(format!("/proc/self/fd/{}", fd)).ok();
             unsafe { libc::close(fd) };
@@ -271,6 +284,20 @@ mod tests {
     #[test]
     fn test_confine_dot() {
         assert_eq!(confine("/usr/./bin/../lib"), PathBuf::from("/usr/lib"));
+    }
+
+    #[test]
+    fn test_confine_keeps_non_utf8_component() {
+        let path = Path::new(OsStr::from_bytes(b"/tmp/\xff"));
+        assert_eq!(
+            confine(path),
+            PathBuf::from(OsStr::from_bytes(b"/tmp/\xff"))
+        );
+        let dotted = Path::new(OsStr::from_bytes(b"/tmp/../tmp/\xff"));
+        assert_eq!(
+            confine(dotted),
+            PathBuf::from(OsStr::from_bytes(b"/tmp/\xff"))
+        );
     }
 
     #[test]
