@@ -36,7 +36,22 @@ impl ProcessGroups {
     // replaces is either the same group or one that no longer exists.
     pub fn track(&self, pgid: i32, leader: OwnedFd) {
         if let Ok(mut leaders) = self.leaders.lock() {
+            // Forget the groups no signal can reach any more. Without this
+            // the table keeps a pidfd for every group the sandbox ever made,
+            // and a workload that calls setsid() for each child exhausts the
+            // supervisor's descriptors.
+            leaders.retain(|&pgid, leader| !Self::is_gone(pgid, leader));
             leaders.insert(pgid, leader);
+        }
+    }
+
+    /// Whether no signal can reach the group any more: its leader has exited
+    /// and it has no member left. The test `signal` applies when it sweeps.
+    fn is_gone(pgid: i32, leader: &OwnedFd) -> bool {
+        match signal_group(pgid, leader, 0) {
+            Ok(()) => false,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => has_exited(leader.as_raw_fd()),
+            Err(_) => false,
         }
     }
 
@@ -283,6 +298,43 @@ mod tests {
         assert!(!groups.owns(leader));
         assert_eq!(groups.signal(libc::SIGKILL).unwrap(), 0);
         assert!(groups.leaders.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn track_forgets_a_group_that_emptied() {
+        let (leader, _) = spawn_group(false);
+        let groups = ProcessGroups::new();
+        groups.track(leader, pidfd_open(leader as u32, 0).unwrap());
+
+        unsafe { libc::kill(leader, libc::SIGKILL) };
+        reap(leader);
+        let (next, _) = spawn_group(false);
+        groups.track(next, pidfd_open(next as u32, 0).unwrap());
+
+        assert!(!groups.tracks(leader));
+        assert!(groups.tracks(next));
+        assert_eq!(groups.leaders.lock().unwrap().len(), 1);
+
+        unsafe { libc::kill(next, libc::SIGKILL) };
+        reap(next);
+    }
+
+    #[test]
+    fn track_keeps_a_group_whose_members_outlive_its_leader() {
+        let (leader, member) = spawn_group(true);
+        let member = member.unwrap();
+        let groups = ProcessGroups::new();
+        groups.track(leader, pidfd_open(leader as u32, 0).unwrap());
+
+        unsafe { libc::kill(leader, libc::SIGKILL) };
+        reap(leader);
+        let (next, _) = spawn_group(false);
+        groups.track(next, pidfd_open(next as u32, 0).unwrap());
+
+        assert!(groups.tracks(leader));
+        assert_eq!(groups.signal(libc::SIGKILL).unwrap(), 2);
+        wait_gone(member);
+        reap(next);
     }
 
     #[test]
