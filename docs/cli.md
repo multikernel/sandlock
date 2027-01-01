@@ -269,11 +269,26 @@ cannot be killed by name. Registration is enabled by default.
 directory (`$XDG_CACHE_HOME/sandlock/images`, default
 `~/.cache/sandlock/images`), newest first.
 
+`sandlock image rm DIGEST` removes one cached image matching a full digest
+or unique lowercase hex prefix. It refuses to remove an image that is in
+use by a running sandbox or an active pull.
+
+`sandlock image prune` removes unused cached images, unlocked temporary
+entries, and unreferenced manifest/index blobs. Images held by a running
+sandbox or an active pull (along with any manifests or indexes that
+reference them) are kept.
+
 ```
 $ sandlock image list
 DIGEST             SIZE  UNPACKED
 b2c3d4e5f6a7   184.2 MB  3m ago
 a1b2c3d4e5f6    12.5 KB  2d ago
+
+$ sandlock image rm a1b2c3d4e5f6
+Removed a1b2c3d4e5f6
+
+$ sandlock image prune
+Removed 1 image(s), 2 temp entries, 3 blob(s).
 ```
 
 ## Generating a profile

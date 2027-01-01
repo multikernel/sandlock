@@ -629,6 +629,8 @@ struct Runtime {
     /// coordinator owns the single commit/abort. See [`SharedCow`].
     #[cfg(feature = "cow")]
     shared_cow: Option<SharedCow>,
+    #[cfg(feature = "image")]
+    image_lock: Option<crate::image::ImageLock>,
     // The interactive child took the terminal's foreground process group at
     // spawn; whoever reaps it must hand the foreground back to this process.
     tty_foreground_taken: bool,
@@ -850,6 +852,9 @@ pub struct Sandbox {
 
     // Environment
     pub chroot: Option<PathBuf>,
+    #[cfg(feature = "image")]
+    #[serde(skip)]
+    pub(crate) image_rootfs: Option<PathBuf>,
 
     /// When set, the confined child runs this function in-process instead of
     /// `execve`-ing a workload. Used to run an in-sandbox PID-1 (the OCI
@@ -998,6 +1003,8 @@ impl Clone for Sandbox {
             fs_mount: self.fs_mount.clone(),
             fs_mount_ro: self.fs_mount_ro.clone(),
             chroot: self.chroot.clone(),
+            #[cfg(feature = "image")]
+            image_rootfs: self.image_rootfs.clone(),
             in_child_main: self.in_child_main,
             clean_env: self.clean_env,
             env: self.env.clone(),
@@ -1437,6 +1444,10 @@ impl Sandbox {
         };
         let exit_status = exit_status.clone();
         let changes = self.settle_branch().await;
+        #[cfg(feature = "image")]
+        {
+            self.rt_mut().image_lock = None;
+        }
         let (stdout, stderr) = self.collect_pipe_drains().await;
         Ok(RunResult {
             exit_status,
@@ -1744,6 +1755,9 @@ impl Sandbox {
         // translate the checkpoint's HOST-recorded mapping/fd paths into the
         // child's in-chroot view before the stub reopens them. Empty/None
         // without a chroot, leaving paths untranslated.
+        self.ensure_runtime()?;
+        #[cfg(feature = "image")]
+        self.lock_image()?;
         let chroot_root = crate::chroot::resolve::resolve_chroot_root(self.chroot.as_deref())?;
         let mounts = crate::chroot::resolve::resolve_chroot_mounts(&self.fs_mount);
         let plan = restore_blob::plan(cp, chroot_root.as_deref(), &mounts)
@@ -1752,7 +1766,6 @@ impl Sandbox {
         let channel = resume::StubChannel::new(&plan.blob)
             .map_err(|e| SandboxRuntimeError::Child(format!("restore control channel: {e}")))?;
 
-        self.ensure_runtime()?;
         self.rt_mut().extra_fds = channel.extra_fds();
         self.rt_mut().exec_fd = Some(crate::checkpoint::STUB_FD);
         self.create_interactive(&["sandlock-restore-stub"]).await?;
@@ -2183,6 +2196,8 @@ impl Sandbox {
                 exec_r: None,
                 #[cfg(feature = "cow")]
                 shared_cow: None,
+                #[cfg(feature = "image")]
+                image_lock: None,
                 tty_foreground_taken: false,
                 control_handle: None,
                 control_claim: None,
@@ -2304,8 +2319,28 @@ impl Sandbox {
             exec_r: None,
             #[cfg(feature = "cow")]
             shared_cow: None,
+            #[cfg(feature = "image")]
+            image_lock: None,
             tty_foreground_taken: false,
         }));
+        Ok(())
+    }
+
+    #[cfg(feature = "image")]
+    fn lock_image(&mut self) -> Result<(), crate::error::SandlockError> {
+        if self.rt().image_lock.is_some() {
+            return Ok(());
+        }
+        let Some(rootfs) = self.image_rootfs.as_deref() else {
+            return Ok(());
+        };
+        let image_dir = rootfs.parent().ok_or_else(|| {
+            crate::error::SandboxRuntimeError::Child(format!(
+                "image rootfs {} has no parent directory",
+                rootfs.display()
+            ))
+        })?;
+        self.rt_mut().image_lock = Some(crate::image::lock_image_shared(image_dir)?);
         Ok(())
     }
 
@@ -2389,6 +2424,8 @@ impl Sandbox {
             return Err(SandboxRuntimeError::Child("empty command".into()).into());
         }
 
+        #[cfg(feature = "image")]
+        self.lock_image()?;
         // Resolve the chroot root eagerly, before any fork or confinement work:
         // a configured-but-missing chroot must be a hard error, never a silent
         // drop to "no confinement".
@@ -3274,6 +3311,10 @@ impl Drop for Sandbox {
                 // it so nothing is published and nothing is lost.
                 BranchAction::Keep | BranchAction::Defer => cow.keep(),
             }
+        }
+        #[cfg(feature = "image")]
+        if let Some(ref mut rt) = self.runtime {
+            rt.image_lock = None;
         }
     }
 }

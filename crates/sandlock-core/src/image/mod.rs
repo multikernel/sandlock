@@ -28,8 +28,13 @@
 //! # }
 //! ```
 
+use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -80,9 +85,294 @@ impl ImageConfig {
     }
 }
 
+/// Summary of what [`prune`] removed and skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneResult {
+    pub removed_images: Vec<String>,
+    pub skipped_images: Vec<String>,
+    pub removed_temp: usize,
+    pub removed_blobs: usize,
+}
+
+pub(crate) struct ImageLock {
+    _lock: OwnedFd,
+}
+
+enum TryLock {
+    Locked(OwnedFd),
+    Busy,
+    Gone,
+}
+
+pub(super) struct LockedTemp {
+    pub path: PathBuf,
+    _lock: Option<OwnedFd>,
+}
+
 /// List unpacked images in the cache, newest first.
 pub fn list(cache_dir: Option<&Path>) -> Result<Vec<CachedImage>, SandlockError> {
     Cache::new(cache_dir).list()
+}
+
+/// Remove the cached image matching `prefix` (a 1..=64 char lowercase hex
+/// digest or unique prefix). Returns the full removed digest.
+pub fn remove(prefix: &str, cache_dir: Option<&Path>) -> Result<String, SandlockError> {
+    Cache::new(cache_dir).remove(prefix)
+}
+
+/// Remove unused cached images, unlocked temp entries, and unreferenced
+/// manifest/index blobs. Images held by a running sandbox or active pull are
+/// skipped.
+pub fn prune(cache_dir: Option<&Path>) -> Result<PruneResult, SandlockError> {
+    Cache::new(cache_dir).prune()
+}
+
+pub(crate) fn lock_image_shared(image_dir: &Path) -> Result<ImageLock, SandlockError> {
+    let missing = || {
+        SandboxRuntimeError::Child(format!(
+            "image at {} is no longer in the cache; pull the image again",
+            image_dir.display()
+        ))
+        .into()
+    };
+
+    let Some(fd) = open_for_lock(image_dir, true).map_err(SandboxRuntimeError::Io)? else {
+        return Err(missing());
+    };
+    flock_retry_eintr(&fd, libc::LOCK_SH).map_err(SandboxRuntimeError::Io)?;
+
+    let stat = fstat(&fd).map_err(SandboxRuntimeError::Io)?;
+    let meta = match fs::symlink_metadata(image_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(missing()),
+        Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+    };
+    if stat_id(&stat) != meta_id(&meta) {
+        return Err(missing());
+    }
+    let config_ok = match fs::symlink_metadata(image_dir.join(CONFIG_FILE)) {
+        Ok(m) => m.file_type().is_file(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+    };
+    let rootfs_ok = match fs::symlink_metadata(image_dir.join("rootfs")) {
+        Ok(m) => m.file_type().is_dir(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+    };
+    if !config_ok || !rootfs_ok {
+        return Err(missing());
+    }
+    Ok(ImageLock { _lock: fd })
+}
+
+fn flock_retry_eintr(fd: &OwnedFd, op: libc::c_int) -> io::Result<()> {
+    loop {
+        let rc = unsafe { libc::flock(fd.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn is_unsupported_flock_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EBADF) | Some(libc::ENOLCK) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+    )
+}
+
+fn stat_id(stat: &libc::stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+fn meta_id(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+fn open_for_lock(path: &Path, is_dir: bool) -> io::Result<Option<OwnedFd>> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    if is_dir {
+        flags |= libc::O_DIRECTORY;
+    }
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::ELOOP)
+        ) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn try_lock_exclusive(path: &Path, is_dir: bool) -> io::Result<TryLock> {
+    let Some(fd) = open_for_lock(path, is_dir)? else {
+        return Ok(TryLock::Gone);
+    };
+    let stat = fstat(&fd)?;
+    let mode_ok = if is_dir {
+        stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+    } else {
+        stat.st_mode & libc::S_IFMT == libc::S_IFREG
+    };
+    if !mode_ok {
+        return Ok(TryLock::Gone);
+    }
+    if let Err(err) = flock_retry_eintr(&fd, libc::LOCK_EX | libc::LOCK_NB) {
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Ok(TryLock::Busy);
+        }
+        return Err(err);
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TryLock::Gone),
+        Err(e) => return Err(e),
+    };
+    if stat_id(&stat) != meta_id(&meta) {
+        return Ok(TryLock::Gone);
+    }
+    Ok(TryLock::Locked(fd))
+}
+
+pub(super) fn create_locked_temp_dir(
+    dir: &Path,
+    suffix: &str,
+) -> Result<LockedTemp, SandlockError> {
+    fs::create_dir_all(dir).map_err(SandboxRuntimeError::Io)?;
+    loop {
+        let path = dir.join(format!(".tmp-{}{suffix}", uuid::Uuid::new_v4()));
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        }
+        match try_lock_exclusive(&path, true) {
+            Ok(TryLock::Locked(fd)) => {
+                return Ok(LockedTemp {
+                    path,
+                    _lock: Some(fd),
+                });
+            }
+            Ok(TryLock::Busy | TryLock::Gone) => continue,
+            Err(e) if is_unsupported_flock_error(&e) => {
+                return Ok(LockedTemp { path, _lock: None });
+            }
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+pub(super) fn create_locked_temp_file(
+    dir: &Path,
+    suffix: &str,
+) -> Result<LockedTemp, SandlockError> {
+    fs::create_dir_all(dir).map_err(SandboxRuntimeError::Io)?;
+    loop {
+        let path = dir.join(format!(".tmp-{}{suffix}", uuid::Uuid::new_v4()));
+        let file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        };
+        let fd: OwnedFd = file.into();
+        if let Err(err) = flock_retry_eintr(&fd, libc::LOCK_EX | libc::LOCK_NB) {
+            if err.kind() == io::ErrorKind::WouldBlock {
+                continue;
+            }
+            if is_unsupported_flock_error(&err) {
+                return Ok(LockedTemp { path, _lock: None });
+            }
+            return Err(SandboxRuntimeError::Io(err).into());
+        }
+        let stat = fstat(&fd).map_err(SandboxRuntimeError::Io)?;
+        let same = match fs::symlink_metadata(&path) {
+            Ok(m) => stat_id(&stat) == meta_id(&m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        };
+        if !same {
+            continue;
+        }
+        return Ok(LockedTemp {
+            path,
+            _lock: Some(fd),
+        });
+    }
+}
+
+pub(super) fn remove_dir_all_chmod(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(e),
+    }
+    chmod_dirs_writable(path);
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn chmod_dirs_writable(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let mode = meta.mode() & 0o7777;
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_dir()) {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+fn remove_locked_dir(cache_dir: &Path, entry: &Path, _lock: &OwnedFd) -> io::Result<bool> {
+    let trash = cache_dir.join(format!(".tmp-rm-{}", uuid::Uuid::new_v4()));
+    match fs::rename(entry, &trash) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    remove_dir_all_chmod(&trash)?;
+    Ok(true)
 }
 
 /// Resolve `reference` to an unpacked image, unpacking it on first use.
@@ -316,11 +606,274 @@ impl Cache {
         Ok(images)
     }
 
-    fn temp_path(&self, suffix: &str) -> Result<PathBuf, SandlockError> {
-        fs::create_dir_all(&self.dir).map_err(SandboxRuntimeError::Io)?;
-        Ok(self
-            .dir
-            .join(format!(".tmp-{}{suffix}", uuid::Uuid::new_v4())))
+    fn remove(&self, prefix: &str) -> Result<String, SandlockError> {
+        if prefix.is_empty()
+            || prefix.len() > 64
+            || !prefix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(SandboxRuntimeError::Child(format!(
+                "invalid image digest prefix {prefix:?}: expected 1 to 64 lowercase hex characters"
+            ))
+            .into());
+        }
+
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(SandboxRuntimeError::Child(format!(
+                    "no cached image matches {prefix:?}"
+                ))
+                .into());
+            }
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        };
+
+        let mut matches = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !is_hex_digest(name) || !name.starts_with(prefix) {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => matches.push(name.to_string()),
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            }
+        }
+
+        let digest = match matches.len() {
+            0 => {
+                return Err(SandboxRuntimeError::Child(format!(
+                    "no cached image matches {prefix:?}"
+                ))
+                .into());
+            }
+            1 => matches.pop().unwrap(),
+            n => {
+                return Err(SandboxRuntimeError::Child(format!(
+                    "image digest prefix {prefix:?} is ambiguous ({n} matches)"
+                ))
+                .into());
+            }
+        };
+
+        let entry_path = self.dir.join(&digest);
+        match try_lock_exclusive(&entry_path, true) {
+            Ok(TryLock::Locked(lock)) => {
+                let removed = remove_locked_dir(&self.dir, &entry_path, &lock)
+                    .map_err(SandboxRuntimeError::Io)?;
+                if !removed {
+                    return Err(SandboxRuntimeError::Child(format!(
+                        "no cached image matches {prefix:?}"
+                    ))
+                    .into());
+                }
+                Ok(digest)
+            }
+            Ok(TryLock::Busy) => {
+                Err(SandboxRuntimeError::Child(format!("image {} is in use", &digest[..12])).into())
+            }
+            Ok(TryLock::Gone) => Err(SandboxRuntimeError::Child(format!(
+                "no cached image matches {prefix:?}"
+            ))
+            .into()),
+            Err(e) => Err(SandboxRuntimeError::Child(format!(
+                "cannot lock image {} for removal: {e}",
+                &digest[..12]
+            ))
+            .into()),
+        }
+    }
+
+    fn prune(&self) -> Result<PruneResult, SandlockError> {
+        let mut result = PruneResult::default();
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(result),
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        };
+
+        let mut kept_digests = HashSet::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            };
+            let path = entry.path();
+            if is_hex_digest(name) && ft.is_dir() {
+                match try_lock_exclusive(&path, true) {
+                    Ok(TryLock::Locked(lock)) => {
+                        if remove_locked_dir(&self.dir, &path, &lock)
+                            .map_err(SandboxRuntimeError::Io)?
+                        {
+                            result.removed_images.push(name.to_string());
+                        }
+                    }
+                    Ok(TryLock::Busy) => {
+                        result.skipped_images.push(name.to_string());
+                        kept_digests.insert(name.to_string());
+                    }
+                    Ok(TryLock::Gone) => {}
+                    Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+                }
+            } else if name.starts_with(".tmp-") {
+                let is_dir = if ft.is_dir() {
+                    true
+                } else if ft.is_file() {
+                    false
+                } else {
+                    continue;
+                };
+                match try_lock_exclusive(&path, is_dir) {
+                    Ok(TryLock::Locked(_lock)) => {
+                        let removed = if is_dir {
+                            remove_dir_all_chmod(&path).map_err(SandboxRuntimeError::Io)?;
+                            true
+                        } else {
+                            unlink_if_exists(&path).map_err(SandboxRuntimeError::Io)?
+                        };
+                        if removed {
+                            result.removed_temp += 1;
+                        }
+                    }
+                    Ok(TryLock::Busy | TryLock::Gone) => {}
+                    Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+                }
+            }
+        }
+
+        self.prune_blobs(&kept_digests, &mut result)?;
+        result.removed_images.sort();
+        result.skipped_images.sort();
+        Ok(result)
+    }
+
+    fn prune_blobs(
+        &self,
+        kept_digests: &HashSet<String>,
+        result: &mut PruneResult,
+    ) -> Result<(), SandlockError> {
+        let blobs_dir = self.dir.join("blobs/sha256");
+        match fs::symlink_metadata(&blobs_dir) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        }
+        let entries = match fs::read_dir(&blobs_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+        };
+
+        let mut blob_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut kept_blobs: HashSet<String> = HashSet::new();
+        let mut indexes: Vec<(String, Vec<String>)> = Vec::new();
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if name.starts_with(".tmp-") {
+                match try_lock_exclusive(&path, false) {
+                    Ok(TryLock::Locked(_lock)) => {
+                        if unlink_if_exists(&path).map_err(SandboxRuntimeError::Io)? {
+                            result.removed_temp += 1;
+                        }
+                    }
+                    Ok(TryLock::Busy | TryLock::Gone) => {}
+                    Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+                }
+            } else if is_hex_digest(name) {
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) if m.file_type().is_file() => m,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+                };
+                if meta.len() <= oci::MAX_JSON_BLOB {
+                    if let Ok(bytes) = fs::read(&path) {
+                        match oci::parse_node(&bytes, name) {
+                            Ok(oci::Parsed::Manifest(manifest)) => {
+                                if oci::digest_hex(&manifest.config.digest)
+                                    .is_ok_and(|hex| kept_digests.contains(hex))
+                                {
+                                    kept_blobs.insert(name.to_string());
+                                }
+                            }
+                            Ok(oci::Parsed::Index(descs)) => {
+                                let children = descs
+                                    .iter()
+                                    .filter_map(|d| oci::digest_hex(&d.digest).ok())
+                                    .map(String::from)
+                                    .collect();
+                                indexes.push((name.to_string(), children));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                blob_files.push((name.to_string(), path));
+            }
+        }
+
+        loop {
+            let mut changed = false;
+            for (name, children) in &indexes {
+                if !kept_blobs.contains(name) && children.iter().any(|c| kept_blobs.contains(c)) {
+                    kept_blobs.insert(name.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for (name, path) in blob_files {
+            if !kept_blobs.contains(&name)
+                && unlink_if_exists(&path).map_err(SandboxRuntimeError::Io)?
+            {
+                result.removed_blobs += 1;
+            }
+        }
+        Ok(())
     }
 
     fn get_or_build(
@@ -331,10 +884,10 @@ impl Cache {
         if let Some(image) = self.lookup(key) {
             return Ok(image);
         }
-        let tmp = self.temp_path("")?;
-        let result = self.build_into(&tmp, key, build);
+        let tmp = create_locked_temp_dir(&self.dir, "")?;
+        let result = self.build_into(&tmp.path, key, build);
         if result.is_err() {
-            let _ = fs::remove_dir_all(&tmp);
+            let _ = remove_dir_all_chmod(&tmp.path);
         }
         result
     }
@@ -356,12 +909,16 @@ impl Cache {
         // Only an entry without a config can be stale: complete ones are
         // renamed into place whole.
         if entry.exists() && self.lookup(key).is_none() {
-            let _ = fs::remove_dir_all(&entry);
+            if let Ok(TryLock::Locked(lock)) = try_lock_exclusive(&entry, true) {
+                if self.lookup(key).is_none() {
+                    let _ = remove_locked_dir(&self.dir, &entry, &lock);
+                }
+            }
         }
         match fs::rename(tmp, &entry) {
             Ok(()) => {}
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY) | Some(libc::EEXIST)) => {
-                let _ = fs::remove_dir_all(tmp);
+                let _ = remove_dir_all_chmod(tmp);
             }
             Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
         }
@@ -374,14 +931,19 @@ impl Cache {
     }
 }
 
+fn unlink_if_exists(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn is_hex_digest(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn dir_size(path: &Path) -> io::Result<u64> {
-    use std::collections::HashSet;
-    use std::os::unix::fs::MetadataExt;
-
     let mut total = 0u64;
     let mut seen = HashSet::new();
     let mut stack = vec![path.to_path_buf()];
@@ -839,5 +1401,299 @@ mod tests {
             }
             other => panic!("expected PermissionDenied IO error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn remove_by_full_digest_and_unique_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d1 = format!("a1{}", "0".repeat(62));
+        let d2 = format!("b2{}", "0".repeat(62));
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        write_cached_image(tmp.path(), &d1, b"{}", mtime);
+        write_cached_image(tmp.path(), &d2, b"{}", mtime);
+
+        assert_eq!(remove(&d1, Some(tmp.path())).unwrap(), d1);
+        assert!(!tmp.path().join(&d1).exists());
+        assert!(tmp.path().join(&d2).exists());
+
+        assert_eq!(remove("b2", Some(tmp.path())).unwrap(), d2);
+        assert!(!tmp.path().join(&d2).exists());
+    }
+
+    #[test]
+    fn remove_rejects_invalid_unknown_and_ambiguous_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d1 = format!("ab1{}", "0".repeat(61));
+        let d2 = format!("ab2{}", "0".repeat(61));
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        write_cached_image(tmp.path(), &d1, b"{}", mtime);
+        write_cached_image(tmp.path(), &d2, b"{}", mtime);
+
+        for bad in ["", "../foo", "AB", "g0", &"a".repeat(65)] {
+            assert!(
+                remove(bad, Some(tmp.path())).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+        assert!(remove("ff", Some(tmp.path()))
+            .unwrap_err()
+            .to_string()
+            .contains("no cached image"));
+        assert!(remove("ab", Some(tmp.path()))
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous"));
+        assert!(tmp.path().join(&d1).exists());
+        assert!(tmp.path().join(&d2).exists());
+    }
+
+    #[test]
+    fn remove_refuses_locked_image_then_succeeds_after_unlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = "e".repeat(64);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let dir = write_cached_image(tmp.path(), &d, b"{}", mtime);
+
+        let lock = lock_image_shared(&dir).unwrap();
+        let err = remove(&d[..12], Some(tmp.path())).unwrap_err().to_string();
+        assert!(err.contains("in use"), "{err}");
+        assert!(dir.exists());
+
+        drop(lock);
+        assert_eq!(remove(&d[..12], Some(tmp.path())).unwrap(), d);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn remove_handles_readonly_subdirectories() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let d = "f".repeat(64);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let dir = write_cached_image(tmp.path(), &d, b"{}", mtime);
+        let ro_555 = dir.join("rootfs/ro555");
+        let ro_500 = ro_555.join("ro500");
+        fs::create_dir_all(&ro_500).unwrap();
+        fs::write(ro_500.join("file"), b"data").unwrap();
+        fs::set_permissions(&ro_500, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&ro_555, fs::Permissions::from_mode(0o555)).unwrap();
+
+        assert_eq!(remove(&d, Some(tmp.path())).unwrap(), d);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn prune_removes_unused_and_unlocked_temp_and_skips_locked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unused = "1".repeat(64);
+        let in_use = "2".repeat(64);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        write_cached_image(tmp.path(), &unused, b"{}", mtime);
+        let in_use_dir = write_cached_image(tmp.path(), &in_use, b"{}", mtime);
+
+        let unlocked_dir = tmp.path().join(".tmp-unlocked");
+        let unlocked_blobs = tmp.path().join(".tmp-old-blobs");
+        let unlocked_tar = tmp.path().join(".tmp-old.tar");
+        let blobs_dir = tmp.path().join("blobs/sha256");
+        let unlocked_blob_tmp = blobs_dir.join(".tmp-blob");
+        fs::create_dir_all(&unlocked_dir).unwrap();
+        fs::create_dir_all(&unlocked_blobs).unwrap();
+        fs::write(&unlocked_tar, b"tar").unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::write(&unlocked_blob_tmp, b"tmp").unwrap();
+
+        let locked_dir = create_locked_temp_dir(tmp.path(), "-blobs").unwrap();
+        let locked_blob_tmp = blobs_dir.join(".tmp-locked");
+        fs::write(&locked_blob_tmp, b"busy").unwrap();
+        let locked_blob_fd = match try_lock_exclusive(&locked_blob_tmp, false).unwrap() {
+            TryLock::Locked(fd) => fd,
+            _ => panic!("expected lock"),
+        };
+
+        let image_lock = lock_image_shared(&in_use_dir).unwrap();
+        let res = prune(Some(tmp.path())).unwrap();
+        assert_eq!(res.removed_images, vec![unused.clone()]);
+        assert_eq!(res.skipped_images, vec![in_use.clone()]);
+        assert_eq!(res.removed_temp, 4);
+        assert_eq!(res.removed_blobs, 0);
+
+        assert!(!tmp.path().join(&unused).exists());
+        assert!(in_use_dir.exists());
+        assert!(!unlocked_dir.exists());
+        assert!(!unlocked_blobs.exists());
+        assert!(!unlocked_tar.exists());
+        assert!(!unlocked_blob_tmp.exists());
+        assert!(locked_dir.path.exists());
+        assert!(locked_blob_tmp.exists());
+
+        drop(locked_blob_fd);
+        drop(locked_dir);
+        drop(image_lock);
+    }
+
+    #[test]
+    fn prune_keeps_referenced_manifests_and_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = "a".repeat(64);
+        let gone = "b".repeat(64);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let kept_dir = write_cached_image(tmp.path(), &kept, b"{}", mtime);
+        write_cached_image(tmp.path(), &gone, b"{}", mtime);
+
+        let blobs_dir = tmp.path().join("blobs/sha256");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        let write_blob = |bytes: &[u8]| {
+            let hex = oci::tests::sha256_hex(bytes);
+            fs::write(blobs_dir.join(&hex), bytes).unwrap();
+            hex
+        };
+
+        let kept_manifest = write_blob(
+            serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"digest": format!("sha256:{kept}"), "size": 2},
+                "layers": []
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let gone_manifest = write_blob(
+            serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"digest": format!("sha256:{gone}"), "size": 2},
+                "layers": []
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let nested_kept_index = write_blob(
+            serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [{"digest": format!("sha256:{kept_manifest}"), "size": 10}]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let top_kept_index = write_blob(
+            serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [{"digest": format!("sha256:{nested_kept_index}"), "size": 10}]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let gone_index = write_blob(
+            serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [{"digest": format!("sha256:{gone_manifest}"), "size": 10}]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let garbage = write_blob(b"not json");
+
+        let lock = lock_image_shared(&kept_dir).unwrap();
+        let res = prune(Some(tmp.path())).unwrap();
+        assert_eq!(res.removed_images, vec![gone]);
+        assert_eq!(res.skipped_images, vec![kept]);
+        assert_eq!(res.removed_blobs, 3);
+
+        assert!(blobs_dir.join(&kept_manifest).exists());
+        assert!(blobs_dir.join(&nested_kept_index).exists());
+        assert!(blobs_dir.join(&top_kept_index).exists());
+        assert!(!blobs_dir.join(&gone_manifest).exists());
+        assert!(!blobs_dir.join(&gone_index).exists());
+        assert!(!blobs_dir.join(&garbage).exists());
+
+        drop(lock);
+    }
+
+    #[test]
+    fn lock_image_shared_waits_for_exclusive_lock_and_errors_if_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d1 = "3".repeat(64);
+        let d2 = "4".repeat(64);
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let dir1 = write_cached_image(tmp.path(), &d1, b"{}", mtime);
+        let dir2 = write_cached_image(tmp.path(), &d2, b"{}", mtime);
+
+        let lock_ex = match try_lock_exclusive(&dir1, true).unwrap() {
+            TryLock::Locked(fd) => fd,
+            _ => panic!("expected exclusive lock"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wait_dir = dir1.clone();
+        let waiter = std::thread::spawn(move || {
+            let lock = lock_image_shared(&wait_dir);
+            tx.send(lock.is_ok()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "lock_image_shared should block while LOCK_EX is held"
+        );
+        drop(lock_ex);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        waiter.join().unwrap();
+
+        let lock_ex = match try_lock_exclusive(&dir2, true).unwrap() {
+            TryLock::Locked(fd) => fd,
+            _ => panic!("expected exclusive lock"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wait_dir = dir2.clone();
+        let waiter = std::thread::spawn(move || {
+            let res = lock_image_shared(&wait_dir);
+            tx.send(res.err().map(|e| e.to_string())).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "lock_image_shared should block while LOCK_EX is held"
+        );
+        remove_locked_dir(tmp.path(), &dir2, &lock_ex).unwrap();
+        drop(lock_ex);
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("expected error after removal");
+        assert!(err.contains("pull the image again"), "{err}");
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn build_into_locks_stale_entry_before_replacing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(Some(tmp.path()));
+        let key = "5".repeat(64);
+        let stale = cache.dir.join(&key);
+        fs::create_dir_all(stale.join("rootfs/old")).unwrap();
+
+        let lock_ex = match try_lock_exclusive(&stale, true).unwrap() {
+            TryLock::Locked(fd) => fd,
+            _ => panic!("expected exclusive lock"),
+        };
+        let locked_tmp = create_locked_temp_dir(&cache.dir, "").unwrap();
+        let res = cache.build_into(&locked_tmp.path, &key, |rootfs| {
+            fs::write(rootfs.join("new"), b"").unwrap();
+            Ok(ImageConfig::default())
+        });
+        assert!(
+            res.is_err(),
+            "build_into must not overwrite a locked stale entry"
+        );
+        assert!(stale.join("rootfs/old").exists());
+        drop(lock_ex);
+
+        let image = cache
+            .get_or_build(&key, |rootfs| {
+                fs::write(rootfs.join("new"), b"").unwrap();
+                Ok(ImageConfig::default())
+            })
+            .unwrap();
+        assert!(image.rootfs.join("new").exists());
+        assert!(!image.rootfs.join("old").exists());
     }
 }

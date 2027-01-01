@@ -41,9 +41,10 @@ pub(super) async fn pull(cache: &Cache, reference: &str) -> Result<Image, Sandlo
         return Ok(image);
     }
 
-    let staging = cache.temp_path("-blobs")?;
-    let result = download_and_unpack(&mut registry, cache, &staging, key, manifest).await;
-    let _ = std::fs::remove_dir_all(&staging);
+    let staging = super::create_locked_temp_dir(&cache.dir, "-blobs")?;
+    let result = download_and_unpack(&mut registry, cache, &staging.path, key, manifest).await;
+    let _ = super::remove_dir_all_chmod(&staging.path);
+    drop(staging);
     result
 }
 
@@ -566,11 +567,16 @@ fn credentials(config_dir: &Path, registry: &str) -> Option<String> {
 
 fn store_atomically(path: &Path, bytes: &[u8]) -> Result<(), SandlockError> {
     let dir = path.parent().expect("blob path has a parent");
-    std::fs::create_dir_all(dir).map_err(SandboxRuntimeError::Io)?;
-    let tmp = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, bytes).map_err(SandboxRuntimeError::Io)?;
-    std::fs::rename(&tmp, path).map_err(SandboxRuntimeError::Io)?;
-    Ok(())
+    let tmp = super::create_locked_temp_file(dir, "")?;
+    let result = (|| {
+        std::fs::write(&tmp.path, bytes).map_err(SandboxRuntimeError::Io)?;
+        std::fs::rename(&tmp.path, path).map_err(SandboxRuntimeError::Io)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp.path);
+    }
+    result
 }
 
 fn sha256_hex(data: &[u8]) -> String {

@@ -1169,3 +1169,67 @@ fn test_image_list_with_xdg_cache_home() {
         lines[1]
     );
 }
+
+#[test]
+#[cfg(feature = "image")]
+fn test_image_rm_and_prune_with_xdg_cache_home() {
+    let cache_home = tempfile::tempdir().expect("tempdir");
+    let images_dir = cache_home.path().join("sandlock/images");
+
+    let d1 = format!("1a{}", "0".repeat(62));
+    let d2 = format!("2b{}", "0".repeat(62));
+    for d in [&d1, &d2] {
+        let dir = images_dir.join(d);
+        std::fs::create_dir_all(dir.join("rootfs")).expect("create rootfs");
+        std::fs::write(dir.join("config.json"), b"{}").expect("write config.json");
+    }
+    let temp_entry = images_dir.join(".tmp-stale");
+    std::fs::create_dir_all(&temp_entry).expect("create temp dir");
+
+    let rm_ok = sandlock_bin()
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .args(["image", "rm", "1a"])
+        .output()
+        .expect("run image rm");
+    assert!(
+        rm_ok.status.success(),
+        "image rm failed: {}",
+        String::from_utf8_lossy(&rm_ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rm_ok.stdout).trim(),
+        format!("Removed {}", &d1[..12])
+    );
+    assert!(!images_dir.join(&d1).exists());
+
+    let rm_missing = sandlock_bin()
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .args(["image", "rm", "deadbeef"])
+        .output()
+        .expect("run image rm missing");
+    assert!(!rm_missing.status.success());
+
+    let prune_out = sandlock_bin()
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .args(["image", "prune"])
+        .output()
+        .expect("run image prune");
+    assert!(
+        prune_out.status.success(),
+        "image prune failed: {}",
+        String::from_utf8_lossy(&prune_out.stderr)
+    );
+    assert!(!images_dir.join(&d2).exists());
+    assert!(!temp_entry.exists());
+
+    let prune_empty = sandlock_bin()
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .args(["image", "prune"])
+        .output()
+        .expect("run image prune empty");
+    assert!(prune_empty.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&prune_empty.stdout),
+        "Nothing to prune.\n"
+    );
+}
