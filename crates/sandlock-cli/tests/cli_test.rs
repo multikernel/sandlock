@@ -39,6 +39,20 @@ fn test_check_command() {
 }
 
 #[test]
+fn test_check_json_is_the_only_output() {
+    let output = sandlock_bin()
+        .args(["check", "--json"])
+        .output()
+        .expect("failed to run sandlock check --json");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
+    assert_eq!(report["arch"], std::env::consts::ARCH);
+    assert!(report["min_landlock_abi"].is_u64(), "{report}");
+    assert!(!report["protections"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn test_run_echo() {
     let output = sandlock_bin()
         .args(args_for_host(&[

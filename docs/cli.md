@@ -134,6 +134,10 @@ sandlock run --port-remap --net-allow-bind 6379 -r /usr -r /lib -r /etc -- redis
 sandlock run --name api.local --port-remap --net-allow-bind 8080 -r /usr -r /lib -r /etc -- python3 server.py
 sandlock run --name web.local --port-remap --net-allow-bind 8080 -r /usr -r /lib -r /etc -- python3 server.py
 
+# Check what this kernel supports (--json for scripts)
+sandlock check
+sandlock check --json
+
 # List all running sandboxes (with uptime and command)
 sandlock ps
 
