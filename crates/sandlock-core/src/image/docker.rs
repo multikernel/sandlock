@@ -30,13 +30,13 @@ pub(super) async fn pull(cache: &Cache, name: &str) -> Result<Image, SandlockErr
         return Ok(image);
     }
 
-    let archive = cache.temp_path(".tar")?;
-    let saved = save(&docker, name, &archive).await;
+    let archive = super::create_locked_temp_file(&cache.dir, ".tar")?;
+    let saved = save(&docker, name, &archive.path).await;
     let result = match saved {
         Ok(()) => {
-            let (cache, archive) = (cache.clone(), archive.clone());
+            let (cache, archive_path) = (cache.clone(), archive.path.clone());
             blocking(move || {
-                let blobs = oci::LayoutArchive::open(&archive).map_err(|e| {
+                let blobs = oci::LayoutArchive::open(&archive_path).map_err(|e| {
                     docker_error(format!("{e} (image save needs Docker 25 or newer)"))
                 })?;
                 let manifest = oci::resolve(&blobs, None)?;
@@ -46,7 +46,8 @@ pub(super) async fn pull(cache: &Cache, name: &str) -> Result<Image, SandlockErr
         }
         Err(e) => Err(e),
     };
-    let _ = std::fs::remove_file(&archive);
+    let _ = std::fs::remove_file(&archive.path);
+    drop(archive);
     result
 }
 

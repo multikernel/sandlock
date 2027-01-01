@@ -225,6 +225,13 @@ enum ProfileAction {
 enum ImageAction {
     /// List cached images
     List,
+    /// Remove a cached image by digest or unique prefix
+    Rm {
+        /// Full digest or unique lowercase hex prefix
+        digest: String,
+    },
+    /// Remove unused cached images, unlocked temp entries, and unreferenced blobs
+    Prune,
 }
 
 /// Arguments for the `learn` subcommand.
@@ -584,6 +591,14 @@ async fn main() -> Result<()> {
                             );
                         }
                     }
+                }
+                ImageAction::Rm { digest } => {
+                    let removed = sandlock_core::image::remove(&digest, None)?;
+                    println!("Removed {}", &removed[..12.min(removed.len())]);
+                }
+                ImageAction::Prune => {
+                    let res = sandlock_core::image::prune(None)?;
+                    println!("{}", format_prune_summary(&res));
                 }
             }
         }
@@ -1609,6 +1624,35 @@ fn format_image_size(bytes: u64) -> String {
         idx += 1;
     }
     format!("{val:.1} {}", UNITS[idx])
+}
+
+#[cfg(feature = "image")]
+fn format_prune_summary(res: &sandlock_core::image::PruneResult) -> String {
+    let mut parts = Vec::new();
+    if !res.removed_images.is_empty() {
+        parts.push(format!("{} image(s)", res.removed_images.len()));
+    }
+    if res.removed_temp > 0 {
+        let word = if res.removed_temp == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        parts.push(format!("{} temp {word}", res.removed_temp));
+    }
+    if res.removed_blobs > 0 {
+        parts.push(format!("{} blob(s)", res.removed_blobs));
+    }
+    match (parts.is_empty(), res.skipped_images.is_empty()) {
+        (true, true) => "Nothing to prune.".to_string(),
+        (true, false) => format!("Skipped {} in-use image(s).", res.skipped_images.len()),
+        (false, true) => format!("Removed {}.", parts.join(", ")),
+        (false, false) => format!(
+            "Removed {}; skipped {} in-use image(s).",
+            parts.join(", "),
+            res.skipped_images.len()
+        ),
+    }
 }
 
 #[cfg(feature = "image")]

@@ -1307,6 +1307,8 @@ impl SandboxBuilder {
             fs_mount: self.fs_mount,
             fs_mount_ro: self.fs_mount_ro,
             chroot: self.chroot,
+            #[cfg(feature = "image")]
+            image_rootfs: self.image_rootfs,
             in_child_main: None,
             clean_env: self.clean_env,
             env: self.env,
