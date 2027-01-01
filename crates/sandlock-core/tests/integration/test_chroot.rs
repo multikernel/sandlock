@@ -98,6 +98,16 @@ fn build_test_rootfs(name: &str) -> PathBuf {
     rootfs
 }
 
+/// An AF_UNIX address caps at 108 bytes and the rootfs path depends on where
+/// the checkout lives, so bind through the directory's fd instead.
+fn bind_in<T>(dir: PathBuf, name: &str, bind: impl FnOnce(PathBuf) -> std::io::Result<T>) -> T {
+    use std::os::fd::AsRawFd;
+
+    let dir = fs::File::open(dir).unwrap();
+    let path = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+    bind(PathBuf::from(path)).unwrap()
+}
+
 fn cleanup_rootfs(rootfs: &PathBuf) {
     let _ = fs::remove_dir_all(rootfs);
 }
@@ -2794,7 +2804,7 @@ async fn test_chroot_unix_connect_resolves_in_root_and_cwd() {
     use std::os::unix::net::UnixListener;
 
     let rootfs = build_test_rootfs("unix-connect");
-    let listener = UnixListener::bind(rootfs.join("tmp/svc.sock")).unwrap();
+    let listener = bind_in(rootfs.join("tmp"), "svc.sock", UnixListener::bind);
     listener.set_nonblocking(true).unwrap();
 
     for (dir, path) in [
@@ -2825,7 +2835,7 @@ async fn test_chroot_unix_sendto_relative_after_chdir() {
     use std::os::unix::net::UnixDatagram;
 
     let rootfs = build_test_rootfs("unix-sendto");
-    let listener = UnixDatagram::bind(rootfs.join("tmp/svc.dgram")).unwrap();
+    let listener = bind_in(rootfs.join("tmp"), "svc.dgram", UnixDatagram::bind);
     listener.set_nonblocking(true).unwrap();
 
     let r = chroot_unix_send(&rootfs, "dgram", "/tmp", "svc.dgram", "datagram").await;
@@ -2848,9 +2858,9 @@ async fn test_chroot_unix_connect_relative_outside_grant_denied() {
 
     let rootfs = build_test_rootfs("unix-deny");
     fs::create_dir_all(rootfs.join("etc/tmp")).unwrap();
-    let outside = UnixListener::bind(rootfs.join("etc/tmp/svc.sock")).unwrap();
+    let outside = bind_in(rootfs.join("etc/tmp"), "svc.sock", UnixListener::bind);
     outside.set_nonblocking(true).unwrap();
-    let _granted = UnixListener::bind(rootfs.join("tmp/svc.sock")).unwrap();
+    let _granted = bind_in(rootfs.join("tmp"), "svc.sock", UnixListener::bind);
 
     let r = chroot_unix_send(&rootfs, "stream", "/etc", "tmp/svc.sock", "hello").await;
     assert!(!r.success(), "connect outside the write grant must fail");
