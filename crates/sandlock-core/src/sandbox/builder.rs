@@ -1059,6 +1059,17 @@ impl SandboxBuilder {
             }
         }
 
+        // cpu_set_t only has CPU_SETSIZE bits. An id past that makes
+        // CPU_SET index off the end of the mask and abort the child.
+        if let Some(ref cores) = self.cpu_cores {
+            if let Some(&core) = cores.iter().find(|&&core| core >= libc::CPU_SETSIZE as u32) {
+                return Err(SandboxError::Invalid(format!(
+                    "cpu_cores: CPU {core} is outside the affinity mask (valid ids are 0..{})",
+                    libc::CPU_SETSIZE - 1
+                )));
+            }
+        }
+
         // Validate: max_open_files must be non-zero. A zero cap cannot be
         // honoured: the child needs descriptors to reach `main` at all, so it
         // would die before it and exit 127 with an errno far from the setting
