@@ -576,10 +576,14 @@ async fn main() -> Result<()> {
                         println!("{:<12}  {:>9}  {}", "DIGEST", "SIZE", "UNPACKED");
                         for img in &images {
                             let short_digest = &img.digest[..12.min(img.digest.len())];
+                            let size = img
+                                .size
+                                .map(format_image_size)
+                                .unwrap_or_else(|| "?".to_string());
                             println!(
                                 "{:<12}  {:>9}  {}",
                                 short_digest,
-                                format_image_size(img.size),
+                                size,
                                 format_image_age(img.unpacked, now),
                             );
                         }
