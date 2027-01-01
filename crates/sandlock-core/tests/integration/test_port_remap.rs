@@ -205,6 +205,60 @@ async fn test_port_remap_conflict() {
     let _ = std::fs::remove_file(&out);
 }
 
+/// A second bind of the same virtual port can land on a new real port while
+/// the first socket is still open. getsockname on the first socket must still
+/// report the virtual port.
+#[tokio::test]
+async fn test_port_remap_rebind_keeps_first_socket_mapping() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = listener.local_addr().unwrap().port();
+    let out = temp_file("rebind-live");
+
+    let policy = base_policy()
+        .net_allow_bind_port(occupied_port)
+        .port_remap(true)
+        .build()
+        .unwrap();
+
+    let script = format!(
+        concat!(
+            "import socket\n",
+            "PORT = {occupied_port}\n",
+            "s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n",
+            "s1.bind(('127.0.0.1', PORT))\n",
+            "s1.listen(1)\n",
+            "s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n",
+            "s2.bind(('127.0.0.1', PORT))\n",
+            "s2.listen(1)\n",
+            "p1 = s1.getsockname()[1]\n",
+            "p2 = s2.getsockname()[1]\n",
+            "open('{out}', 'w').write(f'{{p1}}:{{p2}}')\n",
+            "s1.close()\n",
+            "s2.close()\n",
+        ),
+        occupied_port = occupied_port,
+        out = out.display()
+    );
+
+    let result = policy
+        .clone()
+        .run_interactive(&["python3", "-c", &script])
+        .await
+        .unwrap();
+    assert!(result.success(), "exit={:?}", result.code());
+    let content = std::fs::read_to_string(&out).unwrap_or_default();
+    assert_eq!(
+        content,
+        format!("{occupied_port}:{occupied_port}"),
+        "getsockname must keep returning the virtual port for both sockets"
+    );
+
+    drop(listener);
+    let _ = std::fs::remove_file(&out);
+}
+
 /// Test loopback under forced remap: the host pre-binds the port so the
 /// supervisor must allocate a different real port, then the sandbox does
 /// bind/listen/connect against the *virtual* port. Exercises both halves
