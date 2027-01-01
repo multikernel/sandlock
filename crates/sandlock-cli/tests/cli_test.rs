@@ -1168,4 +1168,49 @@ fn test_image_list_with_xdg_cache_home() {
         "expected 2.0 KB size: {}",
         lines[1]
     );
+
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unreadable_digest = "b".repeat(64);
+        let unreadable_dir = cache_home
+            .path()
+            .join("sandlock/images")
+            .join(&unreadable_digest);
+        let secret = unreadable_dir.join("rootfs/secret");
+        std::fs::create_dir_all(&secret).expect("create secret");
+        std::fs::write(unreadable_dir.join("config.json"), b"{}").expect("write config.json");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let mixed = sandlock_bin()
+            .env("XDG_CACHE_HOME", cache_home.path())
+            .args(["image", "list"])
+            .output()
+            .expect("failed to run sandlock image list");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+
+        assert!(
+            mixed.status.success(),
+            "mixed image list failed: {}",
+            String::from_utf8_lossy(&mixed.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&mixed.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 3, "expected header + 2 image rows: {stdout}");
+        let readable_row = lines
+            .iter()
+            .find(|l| l.starts_with(&digest[..12]))
+            .expect("missing readable row");
+        let unreadable_row = lines
+            .iter()
+            .find(|l| l.starts_with(&unreadable_digest[..12]))
+            .expect("missing unreadable row");
+        assert!(readable_row.contains("2.0 KB"), "row: {readable_row}");
+        assert!(
+            unreadable_row.split_whitespace().nth(1) == Some("?"),
+            "expected '?' size: {unreadable_row}"
+        );
+    }
 }

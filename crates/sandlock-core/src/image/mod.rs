@@ -54,7 +54,8 @@ pub struct Image {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedImage {
     pub digest: String,
-    pub size: u64,
+    /// Total size in bytes, or `None` when part of the image is unreadable.
+    pub size: Option<u64>,
     pub unpacked: std::time::SystemTime,
 }
 
@@ -291,6 +292,19 @@ impl Cache {
                 Ok(meta) if meta.file_type().is_file() => meta,
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    let dir_meta = match fs::symlink_metadata(&entry_path) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+                    };
+                    images.push(CachedImage {
+                        digest: name.to_string(),
+                        size: None,
+                        unpacked: dir_meta.modified().map_err(SandboxRuntimeError::Io)?,
+                    });
+                    continue;
+                }
                 Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
             };
             match fs::symlink_metadata(entry_path.join("rootfs")) {
@@ -300,7 +314,11 @@ impl Cache {
                 Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
             }
             let unpacked = meta.modified().map_err(SandboxRuntimeError::Io)?;
-            let size = dir_size(&entry_path).map_err(SandboxRuntimeError::Io)?;
+            let size = match dir_size(&entry_path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => None,
+                Err(e) => return Err(SandboxRuntimeError::Io(e).into()),
+            };
             images.push(CachedImage {
                 digest: name.to_string(),
                 size,
@@ -740,11 +758,11 @@ mod tests {
         assert_eq!(images.len(), 2);
 
         assert_eq!(images[0].digest, newer_digest);
-        assert_eq!(images[0].size, 2 + 25);
+        assert_eq!(images[0].size, Some(2 + 25));
         assert_eq!(images[0].unpacked, newer_time);
 
         assert_eq!(images[1].digest, older_digest);
-        assert_eq!(images[1].size, 2 + 10);
+        assert_eq!(images[1].size, Some(2 + 10));
         assert_eq!(images[1].unpacked, older_time);
     }
 
@@ -774,7 +792,7 @@ mod tests {
         let images = list(Some(&cache_dir)).unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].digest, digest);
-        assert_eq!(images[0].size, 2 + 100);
+        assert_eq!(images[0].size, Some(2 + 100));
     }
 
     #[test]
@@ -815,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn list_errors_on_unreadable_subdirectories() {
+    fn list_reports_unknown_size_for_unreadable_images() {
         use std::os::unix::fs::PermissionsExt;
 
         if unsafe { libc::geteuid() } == 0 {
@@ -823,21 +841,33 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let digest = "6".repeat(64);
-        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4000);
-        let img_dir = write_cached_image(tmp.path(), &digest, b"{}", mtime);
-        let secret = img_dir.join("rootfs/secret");
+        let readable_digest = "6".repeat(64);
+        let unreadable_subdir_digest = "7".repeat(64);
+        let unreadable_dir_digest = "8".repeat(64);
+        let base_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4000);
+
+        let readable_dir = write_cached_image(tmp.path(), &readable_digest, b"{}", base_time);
+        fs::write(readable_dir.join("rootfs/ok.bin"), vec![0u8; 10]).unwrap();
+
+        let sub_dir = write_cached_image(tmp.path(), &unreadable_subdir_digest, b"{}", base_time);
+        let secret = sub_dir.join("rootfs/secret");
         fs::create_dir_all(&secret).unwrap();
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
 
+        let locked_dir = write_cached_image(tmp.path(), &unreadable_dir_digest, b"{}", base_time);
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
         let res = list(Some(tmp.path()));
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-        match res.unwrap_err() {
-            SandlockError::Runtime(SandboxRuntimeError::Io(e)) => {
-                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-            }
-            other => panic!("expected PermissionDenied IO error, got {other:?}"),
-        }
+        let images = res.unwrap();
+        assert_eq!(images.len(), 3);
+
+        let by_digest = |d: &str| images.iter().find(|img| img.digest == d).unwrap();
+        assert_eq!(by_digest(&readable_digest).size, Some(2 + 10));
+        assert_eq!(by_digest(&unreadable_subdir_digest).size, None);
+        assert_eq!(by_digest(&unreadable_subdir_digest).unpacked, base_time);
+        assert_eq!(by_digest(&unreadable_dir_digest).size, None);
     }
 }
