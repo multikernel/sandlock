@@ -20,8 +20,8 @@ classifiers = [
 
 [project.optional-dependencies]
 guard = ["sandlock-guard>=0.1,<0.2"]
-mcp = ["mcp>=1.0"]
-mcp-remote = ["mcp>=1.0", "uvicorn>=0.20", "starlette>=0.27"]
+mcp = ["mcp>=1.0,<2"]
+mcp-remote = ["mcp>=1.0,<2", "uvicorn>=0.20", "starlette>=0.27"]
 
 [project.urls]
 Homepage = "https://github.com/multikernel/sandlock"

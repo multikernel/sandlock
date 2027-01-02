@@ -206,17 +206,18 @@ def _validate_max_memory(value: str) -> None:
     if not s:
         raise ValueError("max_memory must not be empty")
     body = s
-    if s[-1].isalpha():
+    suffix = None
+    if s[-1].isascii() and s[-1].isalpha():
         body, suffix = s[:-1].strip(), s[-1].upper()
-        if suffix not in _SIZE_SUFFIXES:
-            raise ValueError(
-                f"invalid max_memory {value!r}: unknown suffix {s[-1]!r}; "
-                "expected K, M, or G (e.g. '512M')"
-            )
     if not body.isascii() or not body.isdigit():
         raise ValueError(
             f"invalid max_memory {value!r}: expected a byte count or a size "
             "like '512M'"
+        )
+    if suffix is not None and suffix not in _SIZE_SUFFIXES:
+        raise ValueError(
+            f"invalid max_memory {value!r}: unknown suffix {s[-1]!r}; "
+            "expected K, M, or G (e.g. '512M')"
         )
     if int(body) == 0:
         raise ValueError(f"invalid max_memory {value!r}: must be greater than zero")

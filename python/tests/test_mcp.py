@@ -305,7 +305,7 @@ class TestMaxMemoryValidation:
         with pytest.raises(ValueError, match="max_memory must be a size string"):
             server.create_server(str(tmp_path), max_memory=512)
         with pytest.raises(ValueError, match="max_memory must be a size string"):
-            server.create_server(str(tmp_path), max_memory=None)
+            server._validate_max_memory(None)
 
     def test_max_memory_reject_empty_string(self, tmp_path):
         server = _import_server()
