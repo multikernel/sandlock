@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import tempfile
 
@@ -153,28 +154,123 @@ _TOOL_DEFS: list[dict] = [
 # ---------------------------------------------------------------------------
 
 
-def _register_tools(sandbox: McpSandbox, workspace: str) -> None:
-    """Register built-in tools on the McpSandbox."""
-    for td in _TOOL_DEFS:
+def _resolve_tool_defs(tools: list[str] | None) -> list[dict]:
+    """Filter ``_TOOL_DEFS`` down to the requested tools.
+
+    ``tools=None`` (or empty) selects all tools.  Raises ValueError listing
+    the valid names when an unknown tool is requested.
+    """
+    if not tools:
+        return list(_TOOL_DEFS)
+    valid = [td["name"] for td in _TOOL_DEFS]
+    unknown = [name for name in tools if name not in valid]
+    if unknown:
+        raise ValueError(
+            f"unknown tool(s): {', '.join(unknown)}; "
+            f"valid tools: {', '.join(valid)}"
+        )
+    wanted = set(tools)
+    return [td for td in _TOOL_DEFS if td["name"] in wanted]
+
+
+_SIZE_SUFFIXES = frozenset("KMG")
+
+
+def _validate_timeout(timeout: float) -> float:
+    """Validate the per-call timeout, returning it as a float.
+
+    Raises ValueError for booleans, non-numeric, non-finite (NaN/inf),
+    or non-positive values.
+    """
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError(f"timeout must be a number of seconds, got {timeout!r}")
+    if not math.isfinite(timeout):
+        raise ValueError(f"timeout must be finite, got {timeout!r}")
+    if timeout <= 0:
+        raise ValueError(f"timeout must be greater than zero, got {timeout!r}")
+    return float(timeout)
+
+
+def _validate_max_memory(value: str) -> None:
+    """Validate a ``max_memory`` size string at startup.
+
+    The core parses the string only when a sandbox is built (per tool
+    call), so a typo would otherwise surface deep in the sandbox
+    machinery.  Mirrors the core's ``ByteSize::parse`` grammar: a byte
+    count, optionally suffixed with K, M, or G (case-insensitive).
+    Raises ValueError on anything else, including zero.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"max_memory must be a size string like '512M', got {value!r}")
+    s = value.strip()
+    if not s:
+        raise ValueError("max_memory must not be empty")
+    body = s
+    suffix = None
+    if s[-1].isascii() and s[-1].isalpha():
+        body, suffix = s[:-1].strip(), s[-1].upper()
+    if not body.isascii() or not body.isdigit():
+        raise ValueError(
+            f"invalid max_memory {value!r}: expected a byte count or a size "
+            "like '512M'"
+        )
+    if suffix is not None and suffix not in _SIZE_SUFFIXES:
+        raise ValueError(
+            f"invalid max_memory {value!r}: unknown suffix {s[-1]!r}; "
+            "expected K, M, or G (e.g. '512M')"
+        )
+    if int(body) == 0:
+        raise ValueError(f"invalid max_memory {value!r}: must be greater than zero")
+
+
+def _register_tools(
+    sandbox: McpSandbox,
+    workspace: str,
+    tool_defs: list[dict],
+    max_memory: str | None = None,
+) -> None:
+    """Register the selected built-in tools on the McpSandbox."""
+    for td in tool_defs:
+        capabilities = td["capabilities_extra"](workspace)
+        if max_memory is not None:
+            capabilities = {**capabilities, "max_memory": max_memory}
         sandbox.add_tool(
             td["name"],
             td["func"],
             description=td["description"],
-            capabilities=td["capabilities_extra"](workspace),
+            capabilities=capabilities,
             input_schema=td["input_schema"],
         )
 
 
-def create_server(workspace: str) -> tuple[Server, McpSandbox]:
+def create_server(
+    workspace: str,
+    *,
+    timeout: float = 30.0,
+    max_memory: str | None = None,
+    tools: list[str] | None = None,
+) -> tuple[Server, McpSandbox]:
     """Create and configure the MCP server.
+
+    Args:
+        workspace: Sandbox workspace directory.
+        timeout: Time limit (seconds) per tool call.
+        max_memory: Memory limit applied to every tool (e.g. ``"512M"``).
+            When None, each tool keeps its built-in limit.
+        tools: Names of the tools to enable; None enables all of them.
+            Disabled tools are neither listed nor callable.
 
     Returns:
         (server, sandbox) tuple.
     """
+    timeout = _validate_timeout(timeout)
+    if max_memory is not None:
+        _validate_max_memory(max_memory)
     os.makedirs(workspace, exist_ok=True)
 
-    sandbox = McpSandbox(workspace=workspace)
-    _register_tools(sandbox, workspace)
+    tool_defs = _resolve_tool_defs(tools)
+    sandbox = McpSandbox(workspace=workspace, timeout=timeout)
+    _register_tools(sandbox, workspace, tool_defs, max_memory=max_memory)
 
     server = Server(
         name="sandlock",
@@ -188,16 +284,14 @@ def create_server(workspace: str) -> tuple[Server, McpSandbox]:
     # -- list_tools handler --
     @server.list_tools()
     async def handle_list_tools() -> list[types.Tool]:
-        tools = []
-        for td in _TOOL_DEFS:
-            tools.append(
-                types.Tool(
-                    name=td["name"],
-                    description=td["description"],
-                    inputSchema=td["input_schema"],
-                )
+        return [
+            types.Tool(
+                name=td["name"],
+                description=td["description"],
+                inputSchema=td["input_schema"],
             )
-        return tools
+            for td in tool_defs
+        ]
 
     # -- call_tool handler --
     @server.call_tool()
@@ -265,7 +359,7 @@ def _run_sse(server: Server, host: str, port: int) -> None:
     uvicorn.run(app, host=host, port=port)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Sandlock MCP server — sandboxed tool execution",
     )
@@ -291,10 +385,54 @@ def main() -> None:
         default=8080,
         help="Port to bind to for SSE transport (default: 8080)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        metavar="SECS",
+        help="Time limit per tool call in seconds (default: 30)",
+    )
+    parser.add_argument(
+        "--max-memory",
+        default=None,
+        metavar="SIZE",
+        help="Memory limit applied to every tool, e.g. 512M "
+        "(default: per-tool built-in limits)",
+    )
+    parser.add_argument(
+        "--tools",
+        default=None,
+        metavar="LIST",
+        help="Comma-separated tools to enable, e.g. read_file,list_files "
+        "(default: all)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        _validate_timeout(args.timeout)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.max_memory is not None:
+        try:
+            _validate_max_memory(args.max_memory)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    tools = None
+    if args.tools:
+        tools = [name.strip() for name in args.tools.split(",") if name.strip()]
+        try:
+            _resolve_tool_defs(tools)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     def run_with_workspace(workspace: str) -> None:
-        server, _ = create_server(workspace)
+        server, _ = create_server(
+            workspace,
+            timeout=args.timeout,
+            max_memory=args.max_memory,
+            tools=tools,
+        )
         if args.transport == "sse":
             _run_sse(server, args.host, args.port)
         else:
