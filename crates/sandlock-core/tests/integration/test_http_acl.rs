@@ -1443,3 +1443,317 @@ async fn test_http_observer_reports_empty_response_as_complete() {
     assert_eq!(*rec.ends.lock().unwrap(), vec![HttpEnd::Complete]);
     let _ = std::fs::remove_file(&out);
 }
+
+/// Off-port Host headers must be rejected with HTTP 403 and never dialed or
+/// given credentials by the transparent proxy.
+#[tokio::test]
+async fn test_http_off_port_host_header_blocked() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let out = temp_file("offport-host");
+    let secret_file = temp_file("offport-secret");
+    let _ = std::fs::remove_file(&out);
+    std::fs::write(&secret_file, "sk-offport-secret\n").unwrap();
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    listener_a.set_nonblocking(true).unwrap();
+    let captured_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_a = Arc::clone(&captured_a);
+    let stop_a = Arc::new(AtomicBool::new(false));
+    let stop_a_srv = Arc::clone(&stop_a);
+    let srv_a = thread::spawn(move || {
+        let mut conns = Vec::new();
+        while !stop_a_srv.load(Ordering::Relaxed) {
+            match listener_a.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+                    let cap_conn = Arc::clone(&cap_a);
+                    let stop_conn = Arc::clone(&stop_a_srv);
+                    conns.push(thread::spawn(move || {
+                        let mut writer = match stream.try_clone() {
+                            Ok(w) => w,
+                            Err(_) => return,
+                        };
+                        let mut reader = BufReader::new(stream);
+                        loop {
+                            let mut line = String::new();
+                            let got_first = loop {
+                                if stop_conn.load(Ordering::Relaxed) {
+                                    break false;
+                                }
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => break false,
+                                    Ok(_) => break true,
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break false,
+                                }
+                            };
+                            if !got_first {
+                                break;
+                            }
+                            if line.trim().is_empty() {
+                                continue;
+                            }
+                            let mut auth = None;
+                            let mut close_requested = false;
+                            let mut content_length = 0usize;
+                            let mut eof = false;
+                            loop {
+                                line.clear();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => {
+                                        eof = true;
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
+                                        if stop_conn.load(Ordering::Relaxed) {
+                                            eof = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        eof = true;
+                                        break;
+                                    }
+                                }
+                                let lower = line.to_ascii_lowercase();
+                                if lower.starts_with("authorization:") {
+                                    auth = line.split_once(':').map(|(_, v)| v.trim().to_string());
+                                }
+                                if lower.starts_with("connection:") && lower.contains("close") {
+                                    close_requested = true;
+                                }
+                                if lower.starts_with("content-length:") {
+                                    content_length = line
+                                        .split(':')
+                                        .nth(1)
+                                        .and_then(|v| v.trim().parse().ok())
+                                        .unwrap_or(0);
+                                }
+                                if line == "\r\n" || line == "\n" {
+                                    break;
+                                }
+                            }
+                            if eof {
+                                break;
+                            }
+                            if content_length > 0 {
+                                let mut body = vec![0u8; content_length];
+                                if reader.read_exact(&mut body).is_err() {
+                                    break;
+                                }
+                            }
+                            cap_conn.lock().unwrap().push(auth);
+                            let resp = if close_requested {
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            } else {
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                            };
+                            if writer.write_all(resp.as_bytes()).is_err()
+                                || writer.flush().is_err()
+                            {
+                                break;
+                            }
+                            if close_requested {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for h in conns {
+            let _ = h.join();
+        }
+    });
+
+    let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_c = listener_c.local_addr().unwrap().port();
+    listener_c.set_nonblocking(true).unwrap();
+    let hits_c = Arc::new(AtomicUsize::new(0));
+    let hits_c_srv = Arc::clone(&hits_c);
+    let stop_c = Arc::new(AtomicBool::new(false));
+    let stop_c_srv = Arc::clone(&stop_c);
+    let srv_c = thread::spawn(move || {
+        while !stop_c_srv.load(Ordering::Relaxed) {
+            match listener_c.accept() {
+                Ok((mut stream, _)) => {
+                    hits_c_srv.fetch_add(1, Ordering::SeqCst);
+                    handle_http_conn(&mut stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut policy = base_policy()
+        .net_allow_bind("*")
+        .net_allow(format!("127.0.0.1:{port_a}"))
+        .http_allow("GET 127.0.0.1/api/*")
+        .http_port(port_a)
+        .credential("api", &format!("file:{}", secret_file.display()))
+        .fs_deny(&secret_file)
+        .http_auth("GET 127.0.0.1/api/* bearer api")
+        .build()
+        .unwrap();
+
+    let script = format!(
+        concat!(
+            "import socket\n",
+            "def recv_one(s):\n",
+            "    buf = b''\n",
+            "    while True:\n",
+            "        chunk = s.recv(4096)\n",
+            "        if not chunk:\n",
+            "            break\n",
+            "        buf += chunk\n",
+            "        if b'\\r\\n\\r\\n' in buf:\n",
+            "            head, body = buf.split(b'\\r\\n\\r\\n', 1)\n",
+            "            cl = 0\n",
+            "            for ln in head.decode(errors='replace').split('\\r\\n'):\n",
+            "                if ln.lower().startswith('content-length:'):\n",
+            "                    cl = int(ln.split(':', 1)[1].strip())\n",
+            "            if len(body) >= cl:\n",
+            "                break\n",
+            "    lines = buf.decode(errors='replace').splitlines()\n",
+            "    return lines[0] if lines else '<empty>'\n",
+            "def send(host_hdr, prebind=True):\n",
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "    if prebind:\n",
+            "        s.bind(('127.0.0.1', 0))\n",
+            "    s.connect(('127.0.0.1', {port_a}))\n",
+            "    s.sendall(f'GET /api/check HTTP/1.1\\r\\nHost: {{host_hdr}}\\r\\nConnection: close\\r\\n\\r\\n'.encode())\n",
+            "    line = recv_one(s)\n",
+            "    s.close()\n",
+            "    return line\n",
+            "r_ok = send('127.0.0.1:{port_a}', True)\n",
+            "r_off = send('127.0.0.1:{port_c}', True)\n",
+            "r_unbound_ok = send('127.0.0.1:{port_a}', False)\n",
+            "r_unbound_off = send('127.0.0.1:{port_c}', False)\n",
+            "ska = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "ska.connect(('127.0.0.1', {port_a}))\n",
+            "ska.sendall(b'GET /api/check HTTP/1.1\\r\\nHost: 127.0.0.1:{port_a}\\r\\n\\r\\n')\n",
+            "r_ka1 = recv_one(ska)\n",
+            "ska.sendall(b'GET /api/check HTTP/1.1\\r\\nHost: 127.0.0.1:{port_c}\\r\\n\\r\\n')\n",
+            "r_ka2_off = recv_one(ska)\n",
+            "ska.sendall(b'GET /api/check HTTP/1.1\\r\\nHost: 127.0.0.1:{port_a}\\r\\nConnection: close\\r\\n\\r\\n')\n",
+            "r_ka3_ok = recv_one(ska)\n",
+            "ska.close()\n",
+            "s6_ok = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n",
+            "s6_ok.connect(('::ffff:127.0.0.1', {port_a}))\n",
+            "s6_ok.sendall(b'GET /api/check HTTP/1.1\\r\\nHost: 127.0.0.1:{port_a}\\r\\nConnection: close\\r\\n\\r\\n')\n",
+            "r_v6_ok = recv_one(s6_ok)\n",
+            "s6_ok.close()\n",
+            "s6_off = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n",
+            "s6_off.connect(('::ffff:127.0.0.1', {port_a}))\n",
+            "s6_off.sendall(b'GET /api/check HTTP/1.1\\r\\nHost: 127.0.0.1:{port_c}\\r\\nConnection: close\\r\\n\\r\\n')\n",
+            "r_v6_off = recv_one(s6_off)\n",
+            "s6_off.close()\n",
+            "open('{out}', 'w').write('||'.join([r_ok, r_off, r_unbound_ok, r_unbound_off, r_ka1, r_ka2_off, r_ka3_ok, r_v6_ok, r_v6_off]))\n",
+        ),
+        port_a = port_a,
+        port_c = port_c,
+        out = out.display(),
+    );
+
+    let result = policy.run(&["python3", "-c", &script]).await.unwrap();
+    stop_a.store(true, Ordering::Relaxed);
+    stop_c.store(true, Ordering::Relaxed);
+    let _ = srv_a.join();
+    let _ = srv_c.join();
+    let content = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&secret_file);
+
+    assert!(
+        result.success(),
+        "exit={:?}, stdout={:?}, stderr={:?}",
+        result.code(),
+        result.stdout_str(),
+        result.stderr_str()
+    );
+
+    let parts: Vec<&str> = content.split("||").collect();
+    assert_eq!(parts.len(), 9, "unexpected output: {content}");
+    assert!(
+        parts[0].starts_with("HTTP/1.1 200"),
+        "matching port failed: {}",
+        parts[0]
+    );
+    assert!(
+        parts[1].starts_with("HTTP/1.1 403"),
+        "prebound off-port must return 403: {}",
+        parts[1]
+    );
+    assert!(
+        parts[2].starts_with("HTTP/1.1 200"),
+        "unbound matching port failed: {}",
+        parts[2]
+    );
+    assert!(
+        parts[3].starts_with("HTTP/1.1 403"),
+        "unbound off-port must return 403: {}",
+        parts[3]
+    );
+    assert!(
+        parts[4].starts_with("HTTP/1.1 200"),
+        "keep-alive req1 failed: {}",
+        parts[4]
+    );
+    assert!(
+        parts[5].starts_with("HTTP/1.1 403"),
+        "keep-alive off-port req2 must return 403: {}",
+        parts[5]
+    );
+    assert!(
+        parts[6].starts_with("HTTP/1.1 200"),
+        "keep-alive matching req3 failed: {}",
+        parts[6]
+    );
+    assert!(
+        parts[7].starts_with("HTTP/1.1 200"),
+        "v6 dual-stack matching port failed: {}",
+        parts[7]
+    );
+    assert!(
+        parts[8].starts_with("HTTP/1.1 403"),
+        "v6 dual-stack off-port must return 403: {}",
+        parts[8]
+    );
+    assert_eq!(
+        hits_c.load(Ordering::SeqCst),
+        0,
+        "off-port listener must not be contacted"
+    );
+    assert_eq!(
+        captured_a.lock().unwrap().as_slice(),
+        &[
+            Some("Bearer sk-offport-secret".to_string()),
+            Some("Bearer sk-offport-secret".to_string()),
+            Some("Bearer sk-offport-secret".to_string()),
+            Some("Bearer sk-offport-secret".to_string()),
+            Some("Bearer sk-offport-secret".to_string()),
+        ]
+    );
+}
